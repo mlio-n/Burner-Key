@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -77,10 +78,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     set_settings(resolved)
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI):
+    async def lifespan(app: FastAPI):
         set_settings(resolved)
         init_db()
-        yield
+        http_client = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+            timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0),
+            follow_redirects=False,
+        )
+        app.state.http_client = http_client
+        try:
+            yield
+        finally:
+            await http_client.aclose()
 
     app = FastAPI(
         title="Burner Key",
