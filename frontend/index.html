@@ -8,41 +8,91 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
     rel="stylesheet"
-    href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap"
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
   />
   <link rel="stylesheet" href="./styles.css" />
   <script>
-    // Apply the saved theme before first paint so dark mode doesn't flash white.
+    // Dark-first default: apply light theme before first paint only if explicitly saved.
     try {
-      if (localStorage.getItem("burner:theme") === "dark") document.documentElement.dataset.theme = "dark";
+      if (localStorage.getItem("burner:theme") === "light") {
+        document.documentElement.dataset.theme = "light";
+      }
     } catch (e) {}
   </script>
 </head>
-<body data-view="split">
-  <!-- Top bar (Utku) -->
+<body data-view="dashboard">
   <header class="topbar">
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true"></span>
-      <h1>Burner Key</h1>
-    </div>
-    <div class="topbar-cell meta">BYOK Proxy · Bütçe / TTL / Kill Switch</div>
-    <button id="tunnelStatusBtn" class="topbar-cell tunnel-cell" type="button" title="Aktif proxy / tünel adresini kopyala">
-      <span id="tunnelDot" class="tunnel-dot" aria-hidden="true"></span>
-      <span id="tunnelStatusText">http://127.0.0.1:8000</span>
-    </button>
-    <div class="spacer"></div>
-    <div class="topbar-cell meta clock" id="clock">--:--:--</div>
-    <div class="topbar-cell theme">
-      <div class="seg" role="group" aria-label="Tema">
-        <button data-theme-set="light" type="button" aria-pressed="true">Light</button>
-        <button data-theme-set="dark" type="button" aria-pressed="false">Dark</button>
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+            <rect x="2" y="2" width="14" height="14" rx="4" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M9 5.5v7M5.5 9h7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <h1>Burner Key</h1>
       </div>
-    </div>
-    <div class="topbar-cell views">
-      <div class="seg" role="group" aria-label="Görünüm">
-        <button data-view-mode="split" type="button" aria-pressed="true">Tümü</button>
-        <button data-view-mode="dashboard" type="button" aria-pressed="false">Panel</button>
-        <button data-view-mode="simulator" type="button" aria-pressed="false">Simülatör</button>
+
+      <nav class="topbar-nav" aria-label="Görünüm">
+        <div class="seg nav-tabs" role="group" aria-label="Sekmeler">
+          <button data-view-mode="dashboard" type="button" aria-pressed="true">Panel</button>
+          <button data-view-mode="simulator" type="button" aria-pressed="false">Simülatör</button>
+        </div>
+        <button
+          data-view-mode="split"
+          type="button"
+          class="icon-btn"
+          aria-pressed="false"
+          title="Bölünmüş Ekran"
+          aria-label="Bölünmüş Ekran"
+        >
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+            <rect x="1.75" y="2.5" width="12.5" height="11" rx="2.2" stroke="currentColor" stroke-width="1.35"/>
+            <path d="M8 2.5v11" stroke="currentColor" stroke-width="1.35"/>
+          </svg>
+        </button>
+      </nav>
+
+      <div class="spacer"></div>
+
+      <div class="topbar-actions">
+        <button
+          id="tunnelStatusBtn"
+          class="icon-btn status-btn"
+          type="button"
+          title="http://127.0.0.1:8000"
+          aria-label="Proxy adresi: http://127.0.0.1:8000 (kopyalamak için tıkla)"
+        >
+          <span id="tunnelDot" class="status-dot" aria-hidden="true"></span>
+        </button>
+
+        <button
+          id="quickEndpointBtn"
+          class="endpoint-pill"
+          type="button"
+          title="http://127.0.0.1:8000/v1 adresini kopyala"
+        >
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+            <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" stroke="currentColor" stroke-width="1.35"/>
+            <path d="M10.5 5.5V3.75A1.25 1.25 0 0 0 9.25 2.5h-5.5A1.25 1.25 0 0 0 2.5 3.75v5.5A1.25 1.25 0 0 0 3.75 10.5H5.5" stroke="currentColor" stroke-width="1.35"/>
+          </svg>
+          <span id="quickEndpointText" lang="en">Endpoint</span>
+        </button>
+
+        <button
+          id="themeToggleBtn"
+          class="icon-btn"
+          type="button"
+          title="Tema Değiştir"
+          aria-label="Tema Değiştir"
+        ></button>
+
+        <button id="openKeyDrawerBtn" class="btn-new-key" type="button">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+            <path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+          <span>Yeni Anahtar</span>
+        </button>
       </div>
     </div>
   </header>
@@ -54,11 +104,20 @@
     <section id="simulator-col">
       <div id="simulator-root"></div>
     </section>
-    <div class="col-resizer" role="separator" tabindex="0" aria-orientation="vertical"
-      aria-label="01 ile 02/03 arasındaki genişlik" aria-valuemin="18" aria-valuemax="50" hidden></div>
-    <div class="col-resizer" role="separator" tabindex="0" aria-orientation="vertical"
-      aria-label="02/03 ile 04 arasındaki genişlik" aria-valuemin="43" aria-valuemax="75" hidden></div>
+    <div
+      id="splitResizer"
+      class="col-resizer"
+      role="separator"
+      tabindex="0"
+      aria-orientation="vertical"
+      aria-label="Panel ile Simülatör arasındaki genişlik"
+      aria-valuemin="30"
+      aria-valuemax="70"
+      hidden
+    ></div>
   </main>
+
+  <div id="drawer-root"></div>
 
   <script type="module">
     import { initDashboard } from "./dashboard.js";

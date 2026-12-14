@@ -1,15 +1,27 @@
 /**
- * Page chrome: theme toggle (light / industrial dark) and drag-to-resize column dividers.
+ * Page chrome: dark-first theme toggle (single-icon sun/moon) and
+ * magnetic-snap draggable panel dividers.
  * Owner: Utku
  */
 
 const THEME_KEY = "burner:theme";
-const COLS_KEY = "burner:cols";
+const SPLIT_KEY = "burner:split";
+const DASH_SPLIT_KEY = "burner:dashSplit";
 
-// Column widths in % of the workspace (generator / keys+log / simulator).
-const DEFAULT_COLS = { gen: 23, mid: 35, sim: 42 };
-const MIN = { gen: 18, mid: 25, sim: 25 };
+const DEFAULT_PCT = 50;
+const MIN_PCT = 30;
+const MAX_PCT = 70;
+const SNAP_RADIUS_PX = 16;
 const WIDE_QUERY = window.matchMedia("(min-width: 1280px)");
+
+const SUN_ICON = `<svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+  <circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.35"/>
+  <path d="M8 1.75v1.4M8 12.85v1.4M1.75 8h1.4M12.85 8h1.4M3.58 3.58l.99.99M11.43 11.43l.99.99M12.42 3.58l-.99.99M4.57 11.43l-.99.99" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+</svg>`;
+
+const MOON_ICON = `<svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+  <path d="M13.2 9.65A5.5 5.5 0 0 1 6.35 2.8a5.5 5.5 0 1 0 6.85 6.85Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+</svg>`;
 
 function readStore(key) {
   try {
@@ -27,78 +39,76 @@ function writeStore(key, value) {
   }
 }
 
-/* ---------- Theme ---------- */
+/* ---------- Theme (Dark-first) ---------- */
 
 function setupTheme() {
-  const buttons = document.querySelectorAll("button[data-theme-set]");
+  const btn = document.getElementById("themeToggleBtn");
+  if (!btn) return;
+
+  function currentTheme() {
+    return document.documentElement.dataset.theme === "light" ? "light" : "dark";
+  }
 
   function apply(theme) {
-    if (theme === "dark") document.documentElement.dataset.theme = "dark";
-    else delete document.documentElement.dataset.theme;
-    buttons.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.themeSet === theme)));
+    if (theme === "light") {
+      document.documentElement.dataset.theme = "light";
+      btn.innerHTML = MOON_ICON;
+      btn.setAttribute("aria-label", "Koyu Temaya Geç");
+      btn.title = "Koyu Tema";
+    } else {
+      delete document.documentElement.dataset.theme;
+      btn.innerHTML = SUN_ICON;
+      btn.setAttribute("aria-label", "Açık Temaya Geç");
+      btn.title = "Açık Tema";
+    }
   }
 
-  apply(readStore(THEME_KEY) === "dark" ? "dark" : "light");
-  buttons.forEach((b) =>
-    b.addEventListener("click", () => {
-      apply(b.dataset.themeSet);
-      writeStore(THEME_KEY, b.dataset.themeSet);
-    })
-  );
+  apply(readStore(THEME_KEY) === "light" ? "light" : "dark");
+
+  btn.addEventListener("click", () => {
+    const next = currentTheme() === "dark" ? "light" : "dark";
+    apply(next);
+    writeStore(THEME_KEY, next);
+  });
 }
 
-/* ---------- Resizable columns ---------- */
+/* ---------- Magnetic-snap panel resizers ---------- */
 
-function loadCols() {
-  try {
-    const c = JSON.parse(readStore(COLS_KEY) || "null");
-    if (c && [c.gen, c.mid, c.sim].every(Number.isFinite)) return clampAll(c);
-  } catch {
-    // fall through to defaults
-  }
-  return { ...DEFAULT_COLS };
+function loadPct(key) {
+  const raw = Number(readStore(key));
+  if (Number.isFinite(raw) && raw >= MIN_PCT && raw <= MAX_PCT) return raw;
+  return DEFAULT_PCT;
 }
 
-function clampAll(c) {
-  const gen = Math.max(MIN.gen, c.gen);
-  const sim = Math.max(MIN.sim, c.sim);
-  const mid = 100 - gen - sim;
-  if (mid < MIN.mid) return { ...DEFAULT_COLS };
-  return { gen, mid, sim };
-}
+function bindResizer({ container, getLeftEl, handle, storageKey, isActive, applyCols }) {
+  if (!container || !handle) return null;
 
-function setupResizers() {
-  const ws = document.getElementById("workspace");
-  const dashCol = document.getElementById("dashboard-col");
-  const handles = Array.from(document.querySelectorAll(".col-resizer"));
-  if (!ws || handles.length !== 2) return;
-
-  let cols = loadCols();
+  let pct = loadPct(storageKey);
   let frame = 0;
+  let snapTimer = null;
 
-  const isActive = () => document.body.dataset.view === "split" && WIDE_QUERY.matches;
-  const dash = () => document.querySelector("#dashboard-root .dash");
-  const genPanel = () => document.querySelector("#dashboard-root .dash > .panel-tool");
+  function flashSnap() {
+    clearTimeout(snapTimer);
+    handle.classList.remove("is-snapped");
+    void handle.offsetWidth;
+    handle.classList.add("is-snapped");
+    snapTimer = setTimeout(() => handle.classList.remove("is-snapped"), 550);
+  }
 
   function position() {
-    const gp = genPanel();
-    if (!isActive() || !gp) return;
-    const wsRect = ws.getBoundingClientRect();
-    const half = parseFloat(getComputedStyle(ws).columnGap || "8") / 2;
-    handles[0].style.left = `${gp.getBoundingClientRect().right - wsRect.left + half}px`;
-    handles[1].style.left = `${dashCol.getBoundingClientRect().right - wsRect.left + half}px`;
-    handles[0].setAttribute("aria-valuenow", String(Math.round(cols.gen)));
-    handles[1].setAttribute("aria-valuenow", String(Math.round(cols.gen + cols.mid)));
+    const leftEl = getLeftEl();
+    if (!isActive() || !leftEl) return;
+    const cRect = container.getBoundingClientRect();
+    const style = getComputedStyle(container);
+    const gap = parseFloat(style.columnGap || "14") / 2;
+    handle.style.left = `${leftEl.getBoundingClientRect().right - cRect.left + gap}px`;
+    handle.setAttribute("aria-valuenow", String(Math.round(pct)));
   }
 
   function apply() {
     const active = isActive();
-    const d = dash();
-    ws.style.gridTemplateColumns = active
-      ? `minmax(0, ${cols.gen + cols.mid}fr) minmax(0, ${cols.sim}fr)`
-      : "";
-    if (d) d.style.gridTemplateColumns = active ? `minmax(0, ${cols.gen}fr) minmax(0, ${cols.mid}fr)` : "";
-    handles.forEach((h) => (h.hidden = !active));
+    applyCols(active, pct);
+    handle.hidden = !active;
     position();
   }
 
@@ -107,77 +117,133 @@ function setupResizers() {
     frame = requestAnimationFrame(apply);
   }
 
-  // which = 0: generator | middle, which = 1: middle | simulator. pct = boundary position in %.
-  function moveBoundary(which, pct) {
-    if (which === 0) {
-      const gen = Math.min(Math.max(pct, MIN.gen), 100 - cols.sim - MIN.mid);
-      cols = { gen, mid: 100 - cols.sim - gen, sim: cols.sim };
-    } else {
-      const edge = Math.min(Math.max(pct, cols.gen + MIN.mid), 100 - MIN.sim);
-      cols = { gen: cols.gen, mid: edge - cols.gen, sim: 100 - edge };
+  function computePctFromClientX(clientX) {
+    const rect = container.getBoundingClientRect();
+    const style = getComputedStyle(container);
+    const padL = parseFloat(style.paddingLeft) || 0;
+    const padR = parseFloat(style.paddingRight) || 0;
+    const innerLeft = rect.left + padL;
+    const innerWidth = Math.max(1, rect.width - padL - padR);
+    const centerX = innerLeft + innerWidth / 2;
+
+    if (Math.abs(clientX - centerX) <= SNAP_RADIUS_PX) {
+      return { nextPct: DEFAULT_PCT, snapped: true };
     }
-    schedule();
+    const rawPct = ((clientX - innerLeft) / innerWidth) * 100;
+    return {
+      nextPct: Math.min(Math.max(rawPct, MIN_PCT), MAX_PCT),
+      snapped: false,
+    };
   }
 
-  function pctFromClientX(clientX) {
-    const rect = ws.getBoundingClientRect();
-    const style = getComputedStyle(ws);
-    const left = rect.left + parseFloat(style.paddingLeft);
-    const width = rect.width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-    return ((clientX - left) / width) * 100;
-  }
+  handle.addEventListener("pointerdown", (e) => {
+    if (!isActive() || e.button !== 0) return;
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    handle.classList.add("is-dragging");
+    document.body.classList.add("is-resizing");
 
-  handles.forEach((handle, which) => {
-    handle.addEventListener("pointerdown", (e) => {
-      if (!isActive() || e.button !== 0) return;
-      e.preventDefault();
-      handle.setPointerCapture(e.pointerId);
-      handle.classList.add("is-dragging");
-      document.body.classList.add("is-resizing");
-
-      const onMove = (ev) => moveBoundary(which, pctFromClientX(ev.clientX));
-      const onUp = () => {
-        handle.removeEventListener("pointermove", onMove);
-        handle.removeEventListener("pointerup", onUp);
-        handle.removeEventListener("pointercancel", onUp);
-        handle.classList.remove("is-dragging");
-        document.body.classList.remove("is-resizing");
-        writeStore(COLS_KEY, JSON.stringify(cols));
-      };
-      handle.addEventListener("pointermove", onMove);
-      handle.addEventListener("pointerup", onUp);
-      handle.addEventListener("pointercancel", onUp);
-    });
-
-    // Keyboard: ←/→ moves 1% (Shift: 5%), Home resets.
-    handle.addEventListener("keydown", (e) => {
-      const step = e.shiftKey ? 5 : 1;
-      const current = which === 0 ? cols.gen : cols.gen + cols.mid;
-      if (e.key === "ArrowLeft") moveBoundary(which, current - step);
-      else if (e.key === "ArrowRight") moveBoundary(which, current + step);
-      else if (e.key === "Home") cols = { ...DEFAULT_COLS };
-      else return;
-      e.preventDefault();
+    const onMove = (ev) => {
+      const prev = pct;
+      const { nextPct, snapped } = computePctFromClientX(ev.clientX);
+      pct = nextPct;
+      if (snapped && prev !== DEFAULT_PCT) {
+        flashSnap();
+      }
       schedule();
-      writeStore(COLS_KEY, JSON.stringify(cols));
-    });
+    };
 
-    // Double-click resets to the default proportions.
-    handle.addEventListener("dblclick", () => {
-      cols = { ...DEFAULT_COLS };
-      schedule();
-      writeStore(COLS_KEY, JSON.stringify(cols));
-    });
+    const onUp = () => {
+      handle.removeEventListener("pointermove", onMove);
+      handle.removeEventListener("pointerup", onUp);
+      handle.removeEventListener("pointercancel", onUp);
+      handle.classList.remove("is-dragging");
+      document.body.classList.remove("is-resizing");
+      writeStore(storageKey, String(pct));
+    };
+
+    handle.addEventListener("pointermove", onMove);
+    handle.addEventListener("pointerup", onUp);
+    handle.addEventListener("pointercancel", onUp);
   });
 
-  new MutationObserver(schedule).observe(document.body, { attributes: true, attributeFilter: ["data-view"] });
+  handle.addEventListener("keydown", (e) => {
+    const step = e.shiftKey ? 5 : 1;
+    if (e.key === "ArrowLeft") pct = Math.max(MIN_PCT, pct - step);
+    else if (e.key === "ArrowRight") pct = Math.min(MAX_PCT, pct + step);
+    else if (e.key === "Home") {
+      pct = DEFAULT_PCT;
+      flashSnap();
+    } else {
+      return;
+    }
+    e.preventDefault();
+    schedule();
+    writeStore(storageKey, String(pct));
+  });
+
+  handle.addEventListener("dblclick", () => {
+    pct = DEFAULT_PCT;
+    flashSnap();
+    schedule();
+    writeStore(storageKey, String(pct));
+  });
+
+  new MutationObserver(schedule).observe(document.body, {
+    attributes: true,
+    attributeFilter: ["data-view"],
+  });
   WIDE_QUERY.addEventListener("change", schedule);
   window.addEventListener("resize", schedule);
-  new ResizeObserver(() => position()).observe(ws);
+  new ResizeObserver(() => position()).observe(container);
 
-  // dashboard.js renders .dash asynchronously; apply once it exists.
-  const waitForDash = () => (dash() ? apply() : requestAnimationFrame(waitForDash));
-  waitForDash();
+  apply();
+  return schedule;
+}
+
+function setupResizers() {
+  const ws = document.getElementById("workspace");
+  const dashCol = document.getElementById("dashboard-col");
+  const splitHandle = document.getElementById("splitResizer");
+
+  bindResizer({
+    container: ws,
+    getLeftEl: () => dashCol,
+    handle: splitHandle,
+    storageKey: SPLIT_KEY,
+    isActive: () => document.body.dataset.view === "split" && WIDE_QUERY.matches,
+    applyCols: (active, pct) => {
+      ws.style.gridTemplateColumns = active
+        ? `minmax(0, ${pct}fr) minmax(0, ${100 - pct}fr)`
+        : "";
+    },
+  });
+
+  // #dashResizer is mounted asynchronously by dashboard.js inside .dash-main
+  function initDashResizer() {
+    const dashMain = document.querySelector("#dashboard-root .dash-main");
+    const keysPanel = dashMain?.querySelector(".panel-keys");
+    const dashHandle = document.getElementById("dashResizer");
+    if (!dashMain || !keysPanel || !dashHandle) {
+      requestAnimationFrame(initDashResizer);
+      return;
+    }
+
+    bindResizer({
+      container: dashMain,
+      getLeftEl: () => keysPanel,
+      handle: dashHandle,
+      storageKey: DASH_SPLIT_KEY,
+      isActive: () => document.body.dataset.view === "dashboard" && WIDE_QUERY.matches,
+      applyCols: (active, pct) => {
+        dashMain.style.gridTemplateColumns = active
+          ? `minmax(0, ${pct}fr) minmax(0, ${100 - pct}fr)`
+          : "";
+      },
+    });
+  }
+
+  initDashResizer();
 }
 
 export function initLayout() {
