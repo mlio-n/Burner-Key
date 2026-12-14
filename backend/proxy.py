@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from typing import Any
 
+import anyio
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -270,24 +271,16 @@ async def _close_owned_client(client: httpx.AsyncClient, owns_client: bool) -> N
         await client.aclose()
 
 
-async def _shielded_release(key_id: int) -> None:
-    task = asyncio.ensure_future(asyncio.to_thread(release_reservation, key_id))
-    try:
-        await asyncio.shield(task)
-    except asyncio.CancelledError:
-        pass
+async def _release_async(key_id: int) -> None:
+    with anyio.CancelScope(shield=True):
+        await asyncio.to_thread(release_reservation, key_id)
 
 
-async def _shielded_add_spend(
+async def _add_spend_async(
     key_id: int, model: str, input_tokens: int, output_tokens: int
 ) -> None:
-    task = asyncio.ensure_future(
-        asyncio.to_thread(add_spend, key_id, model, input_tokens, output_tokens)
-    )
-    try:
-        await asyncio.shield(task)
-    except asyncio.CancelledError:
-        pass
+    with anyio.CancelScope(shield=True):
+        await asyncio.to_thread(add_spend, key_id, model, input_tokens, output_tokens)
 
 
 def _extract_sse_chunk_metrics(payload: dict[str, Any]) -> tuple[int | None, int | None, int]:
@@ -339,13 +332,13 @@ async def _handle_openai_stream(
         upstream_res = await client.send(req, stream=True)
     except httpx.HTTPError:
         await _close_owned_client(client, owns_client)
-        await _shielded_release(key_id)
+        await _release_async(key_id)
         return _error_response(502, "upstream_unreachable", "Upstream provider is unreachable.")
 
     if not (200 <= upstream_res.status_code < 300):
         await upstream_res.aclose()
         await _close_owned_client(client, owns_client)
-        await _shielded_release(key_id)
+        await _release_async(key_id)
         status_out, code_out, msg_out = _map_upstream_status(upstream_res.status_code)
         return _error_response(status_out, code_out, msg_out)
 
@@ -394,31 +387,30 @@ async def _handle_openai_stream(
         except (httpx.HTTPError, asyncio.CancelledError):
             pass
         finally:
-            with contextlib.suppress(httpx.HTTPError, asyncio.CancelledError):
-                await asyncio.shield(asyncio.ensure_future(upstream_res.aclose()))
-            with contextlib.suppress(httpx.HTTPError, asyncio.CancelledError):
-                await asyncio.shield(
-                    asyncio.ensure_future(_close_owned_client(client, owns_client))
-                )
+            with anyio.CancelScope(shield=True):
+                with contextlib.suppress(httpx.HTTPError):
+                    await upstream_res.aclose()
+                with contextlib.suppress(httpx.HTTPError):
+                    await _close_owned_client(client, owns_client)
 
-            if not settled:
-                settled = True
-                if prompt_tokens is not None or completion_tokens is not None:
-                    await _shielded_add_spend(
-                        key_id,
-                        model,
-                        prompt_tokens or 0,
-                        completion_tokens or 0,
-                    )
-                elif saw_content or output_chars > 0:
-                    await _shielded_add_spend(
-                        key_id,
-                        model,
-                        _estimate_prompt_tokens(forward_body),
-                        max(1, math.ceil(output_chars / 4)),
-                    )
-                else:
-                    await _shielded_release(key_id)
+                if not settled:
+                    settled = True
+                    if prompt_tokens is not None or completion_tokens is not None:
+                        await _add_spend_async(
+                            key_id,
+                            model,
+                            prompt_tokens or 0,
+                            completion_tokens or 0,
+                        )
+                    elif saw_content or output_chars > 0:
+                        await _add_spend_async(
+                            key_id,
+                            model,
+                            _estimate_prompt_tokens(forward_body),
+                            max(1, math.ceil(output_chars / 4)),
+                        )
+                    else:
+                        await _release_async(key_id)
 
     return StreamingResponse(
         _sse_stream(),
@@ -465,11 +457,11 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
     upstream_key = target["api_key"]
 
     if not upstream_key and provider != "custom":
-        await _shielded_release(key_id)
+        await _release_async(key_id)
         return _error_response(500, "configuration_error", "Upstream master key is not configured.")
 
     if want_stream and (caller_protocol != "openai" or upstream_protocol != "openai"):
-        await _shielded_release(key_id)
+        await _release_async(key_id)
         return _error_response(
             400,
             "unsupported_stream",
@@ -518,24 +510,24 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
         upstream_res = await client.post(upstream_url, headers=headers, json=forward_body)
     except httpx.HTTPError:
         await _close_owned_client(client, owns_client)
-        await _shielded_release(key_id)
+        await _release_async(key_id)
         return _error_response(502, "upstream_unreachable", "Upstream provider is unreachable.")
 
     await _close_owned_client(client, owns_client)
 
     if not (200 <= upstream_res.status_code < 300):
-        await _shielded_release(key_id)
+        await _release_async(key_id)
         status_out, code_out, msg_out = _map_upstream_status(upstream_res.status_code)
         return _error_response(status_out, code_out, msg_out)
 
     try:
         raw_response = upstream_res.json()
     except ValueError:
-        await _shielded_release(key_id)
+        await _release_async(key_id)
         return _error_response(502, "upstream_invalid_response", "Upstream returned invalid JSON.")
 
     if not isinstance(raw_response, dict):
-        await _shielded_release(key_id)
+        await _release_async(key_id)
         return _error_response(
             502, "upstream_invalid_response", "Upstream returned unexpected payload."
         )
@@ -559,7 +551,7 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
         )
 
     final_body["model"] = requested_model
-    await _shielded_add_spend(key_id, requested_model, input_tokens, output_tokens)
+    await _add_spend_async(key_id, requested_model, input_tokens, output_tokens)
     return JSONResponse(status_code=200, content=final_body)
 
 

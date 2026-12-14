@@ -1,0 +1,606 @@
+"""Deterministic tests for real SSE passthrough, cancellation, auth guard, and redaction."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from cryptography.fernet import Fernet
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import mock_upstream
+import proxy
+from config import Settings
+from keys import get_db
+from main import create_app
+from pricing import SUPPORTED_MODELS
+
+
+def _make_settings(tmp_path: Path, *, enable_mock_vault: bool = True) -> Settings:
+    return Settings(
+        admin_secret="engine-test-admin-secret",
+        encryption_key=Fernet.generate_key().decode("utf-8"),
+        db_path=tmp_path / "engine_test.db",
+        host="127.0.0.1",
+        port=8000,
+        cors_origins=("http://127.0.0.1:8000", "http://localhost:8000"),
+        public_url="http://127.0.0.1:8000",
+        enable_mock_vault=enable_mock_vault,
+        mock_upstream_url="http://127.0.0.1:8001",
+        cookie_secure=False,
+    )
+
+
+def _create_key(
+    client: TestClient,
+    settings: Settings,
+    *,
+    name: str = "sse-key",
+    allowed_models: list[str] | None = None,
+    master_key_id: int | None = None,
+    ttl_minutes: int = 30,
+) -> dict[str, Any]:
+    res = client.post(
+        "/admin/keys",
+        headers={"Authorization": f"Bearer {settings.admin_secret}"},
+        json={
+            "name": name,
+            "budget_limit_usd": 1.0,
+            "ttl_minutes": ttl_minutes,
+            "allowed_models": allowed_models or ["*"],
+            "master_key_id": master_key_id,
+        },
+    )
+    assert res.status_code == 201, res.text
+    return res.json()
+
+
+def _reservation_count() -> int:
+    with get_db() as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM reservations").fetchone()[0])
+
+
+def _key_row(key_id: int) -> dict[str, Any]:
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM burner_keys WHERE id = ?", (key_id,)).fetchone()
+    assert row is not None
+    return dict(row)
+
+
+def _latest_log() -> dict[str, Any]:
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM request_logs ORDER BY id DESC LIMIT 1").fetchone()
+    assert row is not None
+    return dict(row)
+
+
+def _sse_chunk(delta: dict[str, Any]) -> bytes:
+    payload = {"id": "c1", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": delta}]}
+    return f"data: {json.dumps(payload)}\n\n".encode()
+
+
+class _ControlledSSEStream(httpx.AsyncByteStream):
+    """AsyncByteStream driven by explicit asyncio.Events (no fixed sleeps)."""
+
+    def __init__(
+        self,
+        producer: Callable[[Callable[[bytes], Awaitable[None]]], Awaitable[None]],
+    ) -> None:
+        self._producer = producer
+        self._queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.closed = False
+        self._task: asyncio.Task[None] | None = None
+
+    async def _run(self) -> None:
+        async def _emit(chunk: bytes) -> None:
+            if not self.closed:
+                await self._queue.put(chunk)
+
+        try:
+            await self._producer(_emit)
+        finally:
+            await self._queue.put(None)
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        self._task = asyncio.create_task(self._run())
+        while True:
+            item = await self._queue.get()
+            if item is None:
+                break
+            yield item
+
+    async def aclose(self) -> None:
+        self.closed = True
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        await self._queue.put(None)
+
+
+def _mock_stream_client(stream: httpx.AsyncByteStream) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                stream=stream,
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+    )
+
+
+async def _run_asgi_request(
+    app: FastAPI,
+    upstream_client: httpx.AsyncClient,
+    *,
+    path: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    on_body_chunk: Callable[[str], None] | None = None,
+    disconnect_event: asyncio.Event | None = None,
+) -> tuple[int, dict[str, str], str]:
+    """Execute one ASGI request with real incremental streaming and http.disconnect support."""
+    body_bytes = json.dumps(payload).encode("utf-8")
+    raw_headers = [
+        (b"content-type", b"application/json"),
+        *((k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()),
+    ]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "headers": raw_headers,
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+
+    request_sent = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal request_sent
+        if not request_sent:
+            request_sent = True
+            return {"type": "http.request", "body": body_bytes, "more_body": False}
+        if disconnect_event is not None:
+            await disconnect_event.wait()
+        else:
+            await asyncio.Event().wait()
+        return {"type": "http.disconnect"}
+
+    status_code = 500
+    resp_headers: dict[str, str] = {}
+    body_parts: list[str] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal status_code, resp_headers
+        if message["type"] == "http.response.start":
+            status_code = int(message["status"])
+            resp_headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in message.get("headers", [])
+            }
+        elif message["type"] == "http.response.body":
+            text = message.get("body", b"").decode("utf-8", errors="replace")
+            if text:
+                body_parts.append(text)
+                if on_body_chunk is not None:
+                    on_body_chunk(text)
+
+    try:
+        async with app.router.lifespan_context(app):
+            await app.state.http_client.aclose()
+            app.state.http_client = upstream_client
+            await asyncio.wait_for(app(scope, receive, send), timeout=5.0)
+    finally:
+        await upstream_client.aclose()
+
+    return status_code, resp_headers, "".join(body_parts)
+
+
+def test_real_sse_passthrough_headers_stream_options_and_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BURNER_MOCK_STREAM_DELAY_MS", "0")
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        created = _create_key(client, settings, allowed_models=["gpt-4o-mini"])
+        raw_key, key_id = created["api_key"], int(created["id"])
+
+    captured: list[dict[str, Any]] = []
+    mock_transport = httpx.ASGITransport(app=mock_upstream.app)
+
+    async def _record(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return await mock_transport.handle_async_request(request)
+
+    status, headers, body = asyncio.run(
+        _run_asgi_request(
+            app,
+            httpx.AsyncClient(transport=httpx.MockTransport(_record)),
+            path="/v1/chat/completions",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            payload={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "stream_options": {"custom_opt": True},
+                "messages": [{"role": "user", "content": "Hello SSE"}],
+            },
+        )
+    )
+    assert status == 200
+    assert headers["content-type"].startswith("text/event-stream")
+    assert headers["cache-control"] == "no-cache"
+    assert headers["x-accel-buffering"] == "no"
+    assert captured[0]["stream"] is True
+    assert captured[0]["stream_options"] == {"custom_opt": True, "include_usage": True}
+    assert '"delta"' in body and '"usage"' in body and "data: [DONE]" in body
+    assert _key_row(key_id)["request_count"] == 1
+    assert _key_row(key_id)["spent_usd"] > 0
+    assert _reservation_count() == 0
+
+
+def test_sse_missing_usage_chunk_uses_fallback_cost(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        created = _create_key(client, settings, allowed_models=["gpt-4o-mini"])
+        raw_key, key_id = created["api_key"], int(created["id"])
+
+    async def _producer(emit: Callable[[bytes], Awaitable[None]]) -> None:
+        await emit(_sse_chunk({"content": "hello world "}))
+        await emit(_sse_chunk({"reasoning_content": "thinking"}))
+        await emit(b"data: [DONE]\n\n")
+
+    status, _, _ = asyncio.run(
+        _run_asgi_request(
+            app,
+            _mock_stream_client(_ControlledSSEStream(_producer)),
+            path="/v1/chat/completions",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            payload={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "Say hello"}],
+            },
+        )
+    )
+    assert status == 200
+    assert _key_row(key_id)["request_count"] == 1
+    assert _key_row(key_id)["spent_usd"] > 0
+    assert _reservation_count() == 0
+
+
+@pytest.mark.parametrize(
+    ("upstream_status", "expected_status", "expected_code"),
+    [(401, 502, "upstream_auth_error"), (429, 429, "upstream_rate_limit"), (500, 502, "upstream_error")],
+)
+def test_sse_upstream_non_2xx_redacted_and_releases_reservation(
+    tmp_path: Path, upstream_status: int, expected_status: int, expected_code: str
+) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        created = _create_key(client, settings, allowed_models=["gpt-4o-mini"])
+        raw_key, key_id = created["api_key"], int(created["id"])
+
+    leaked = "sk-master-secret-no-leak"
+    client_up = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                upstream_status,
+                json={"error": {"message": f"bad {leaked} at http://127.0.0.1:8001/v1"}},
+            )
+        )
+    )
+    status, _, body = asyncio.run(
+        _run_asgi_request(
+            app,
+            client_up,
+            path="/v1/chat/completions",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            payload={"model": "gpt-4o-mini", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+        )
+    )
+    assert status == expected_status
+    assert json.loads(body)["error"]["code"] == expected_code
+    assert leaked not in body and "127.0.0.1:8001" not in body
+    assert _key_row(key_id)["request_count"] == 0
+    assert _reservation_count() == 0
+
+
+@pytest.mark.parametrize("exc_cls", [httpx.ConnectError, httpx.ReadTimeout])
+@pytest.mark.parametrize("want_stream", [True, False])
+def test_upstream_network_errors_return_502_redacted_and_release_reservation(
+    tmp_path: Path, exc_cls: type[httpx.HTTPError], want_stream: bool
+) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        raw_key = _create_key(client, settings, allowed_models=["gpt-4o-mini"])["api_key"]
+
+    def _raise(req: httpx.Request) -> httpx.Response:
+        raise exc_cls("connect failed to http://127.0.0.1:8001/internal", request=req)
+
+    status, _, body = asyncio.run(
+        _run_asgi_request(
+            app,
+            httpx.AsyncClient(transport=httpx.MockTransport(_raise)),
+            path="/v1/chat/completions",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            payload={"model": "gpt-4o-mini", "stream": want_stream, "messages": [{"role": "user", "content": "hi"}]},
+        )
+    )
+    assert status == 502
+    assert json.loads(body)["error"]["code"] == "upstream_unreachable"
+    assert "127.0.0.1:8001" not in body and "/internal" not in body
+    assert _reservation_count() == 0
+
+
+def test_sse_mid_stream_disconnect_records_fallback_spend_and_closes_upstream(
+    tmp_path: Path,
+) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        created = _create_key(client, settings, allowed_models=["gpt-4o-mini"])
+        raw_key, key_id = created["api_key"], int(created["id"])
+
+    async def _run() -> None:
+        disconnect_event = asyncio.Event()
+        gate = asyncio.Event()
+
+        async def _producer(emit: Callable[[bytes], Awaitable[None]]) -> None:
+            await emit(_sse_chunk({"content": "partial output token"}))
+            await gate.wait()
+
+        stream = _ControlledSSEStream(_producer)
+        try:
+            status, _, _ = await _run_asgi_request(
+                app,
+                _mock_stream_client(stream),
+                path="/v1/chat/completions",
+                headers={"Authorization": f"Bearer {raw_key}"},
+                payload={"model": "gpt-4o-mini", "stream": True, "messages": [{"role": "user", "content": "dc"}]},
+                on_body_chunk=lambda text: disconnect_event.set() if "partial output" in text else None,
+                disconnect_event=disconnect_event,
+            )
+            assert status == 200
+            assert stream.closed is True
+        finally:
+            gate.set()
+
+    asyncio.run(_run())
+    assert _key_row(key_id)["request_count"] == 1
+    assert _key_row(key_id)["spent_usd"] > 0
+    assert _reservation_count() == 0
+
+
+def test_sse_mid_stream_revoke_stops_stream_deterministically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        created = _create_key(client, settings, allowed_models=["gpt-4o-mini"])
+        raw_key, key_id = created["api_key"], int(created["id"])
+
+    mono_now = 1000.0
+    monkeypatch.setattr(proxy.time, "monotonic", lambda: mono_now)
+
+    async def _run() -> None:
+        nonlocal mono_now
+        second_gate = asyncio.Event()
+        triggered = False
+
+        async def _producer(emit: Callable[[bytes], Awaitable[None]]) -> None:
+            await emit(_sse_chunk({"content": "chunk-one "}))
+            await second_gate.wait()
+            await emit(_sse_chunk({"content": "chunk-two "}))
+            await emit(_sse_chunk({"content": "chunk-three"}))
+            await emit(b"data: [DONE]\n\n")
+
+        def _on_chunk(text: str) -> None:
+            nonlocal mono_now, triggered
+            if not triggered and "chunk-one" in text:
+                triggered = True
+                with get_db() as conn:
+                    conn.execute("UPDATE burner_keys SET is_revoked = 1 WHERE id = ?", (key_id,))
+                mono_now += 2.0
+                second_gate.set()
+
+        stream = _ControlledSSEStream(_producer)
+        status, _, body = await _run_asgi_request(
+            app,
+            _mock_stream_client(stream),
+            path="/v1/chat/completions",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            payload={"model": "gpt-4o-mini", "stream": True, "messages": [{"role": "user", "content": "rev"}]},
+            on_body_chunk=_on_chunk,
+        )
+        assert status == 200
+        assert stream.closed is True
+        assert "chunk-one" in body and "chunk-two" not in body and "chunk-three" not in body
+
+    asyncio.run(_run())
+    assert _key_row(key_id)["request_count"] == 1
+    assert _key_row(key_id)["spent_usd"] > 0
+    assert _reservation_count() == 0
+
+
+def test_sse_mid_stream_ttl_expiry_stops_stream_deterministically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        created = _create_key(client, settings, allowed_models=["gpt-4o-mini"], ttl_minutes=5)
+        raw_key, key_id = created["api_key"], int(created["id"])
+
+    expires_at = datetime.fromisoformat(_key_row(key_id)["expires_at"])
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)  # noqa: UP017
+    clock = {"now": expires_at - timedelta(seconds=10)}
+
+    class _FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return clock["now"]
+
+    monkeypatch.setattr(proxy, "datetime", _FakeDatetime)
+
+    async def _run() -> None:
+        second_gate = asyncio.Event()
+        triggered = False
+
+        async def _producer(emit: Callable[[bytes], Awaitable[None]]) -> None:
+            await emit(_sse_chunk({"content": "before-expiry "}))
+            await second_gate.wait()
+            await emit(_sse_chunk({"content": "after-expiry"}))
+            await emit(b"data: [DONE]\n\n")
+
+        def _on_chunk(text: str) -> None:
+            nonlocal triggered
+            if not triggered and "before-expiry" in text:
+                triggered = True
+                clock["now"] = expires_at + timedelta(seconds=1)
+                second_gate.set()
+
+        stream = _ControlledSSEStream(_producer)
+        status, _, body = await _run_asgi_request(
+            app,
+            _mock_stream_client(stream),
+            path="/v1/chat/completions",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            payload={"model": "gpt-4o-mini", "stream": True, "messages": [{"role": "user", "content": "ttl"}]},
+            on_body_chunk=_on_chunk,
+        )
+        assert status == 200
+        assert stream.closed is True
+        assert "before-expiry" in body and "after-expiry" not in body
+
+    asyncio.run(_run())
+    assert _key_row(key_id)["request_count"] == 1
+    assert _key_row(key_id)["spent_usd"] > 0
+    assert _reservation_count() == 0
+
+
+def test_v1_models_auth_guard(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        assert client.get("/v1/models").status_code == 401
+        assert client.get("/v1/models", headers={"Authorization": "Bearer brk_bad"}).status_code == 401
+
+        scoped = _create_key(client, settings, name="scoped", allowed_models=["gpt-4o-mini"])
+        wildcard = _create_key(client, settings, name="wildcard", allowed_models=["*"])
+        revoked = _create_key(client, settings, name="revoked", allowed_models=["*"])
+        expired = _create_key(client, settings, name="expired", allowed_models=["*"])
+
+        client.post(
+            f"/admin/keys/{revoked['id']}/revoke",
+            headers={"Authorization": f"Bearer {settings.admin_secret}"},
+        )
+        past = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()  # noqa: UP017
+        with get_db() as conn:
+            conn.execute("UPDATE burner_keys SET expires_at = ? WHERE id = ?", (past, int(expired["id"])))
+
+        assert client.get("/v1/models", headers={"Authorization": f"Bearer {revoked['api_key']}"}).status_code == 401
+        assert client.get("/v1/models", headers={"Authorization": f"Bearer {expired['api_key']}"}).status_code == 401
+
+        s_res = client.get("/v1/models", headers={"Authorization": f"Bearer {scoped['api_key']}"})
+        assert s_res.status_code == 200
+        assert [m["id"] for m in s_res.json()["data"]] == ["gpt-4o-mini"]
+
+        w_res = client.get("/v1/models", headers={"Authorization": f"Bearer {wildcard['api_key']}"})
+        assert w_res.status_code == 200
+        assert [m["id"] for m in w_res.json()["data"]] == SUPPORTED_MODELS
+
+
+def test_anthropic_cache_tokens_and_stream_rejection(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+    auth_headers = {"Authorization": f"Bearer {settings.admin_secret}"}
+
+    with TestClient(app) as client:
+        mk = client.post(
+            "/admin/master-keys",
+            headers=auth_headers,
+            json={"name": "Anthropic Vault", "provider": "anthropic", "api_key": "sk-ant-test-key"},
+        )
+        assert mk.status_code == 201
+        raw_key = _create_key(
+            client,
+            settings,
+            name="anth-key",
+            allowed_models=["claude-haiku-5-5"],
+            master_key_id=int(mk.json()["id"]),
+        )["api_key"]
+
+    def _anth_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_123",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-5-5",
+                "content": [{"type": "text", "text": "cached ok"}],
+                "stop_reason": "end_turn",
+                "usage": {
+                    "input_tokens": 100,
+                    "cache_creation_input_tokens": 80,
+                    "cache_read_input_tokens": 50,
+                    "output_tokens": 40,
+                },
+            },
+        )
+
+    rej_status, _, rej_body = asyncio.run(
+        _run_asgi_request(
+            app,
+            httpx.AsyncClient(transport=httpx.MockTransport(_anth_handler)),
+            path="/v1/messages",
+            headers={"x-api-key": raw_key},
+            payload={"model": "claude-haiku-5-5", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+        )
+    )
+    assert rej_status == 400
+    assert json.loads(rej_body)["error"]["code"] == "unsupported_stream"
+    assert _reservation_count() == 0
+
+    ok_status, _, ok_body = asyncio.run(
+        _run_asgi_request(
+            app,
+            httpx.AsyncClient(transport=httpx.MockTransport(_anth_handler)),
+            path="/v1/messages",
+            headers={"x-api-key": raw_key},
+            payload={"model": "claude-haiku-5-5", "messages": [{"role": "user", "content": "hi"}]},
+        )
+    )
+    assert ok_status == 200
+    assert json.loads(ok_body)["content"][0]["text"] == "cached ok"
+    log = _latest_log()
+    assert log["input_tokens"] == 250  # 100 + ceil(80 * 1.25) + 50
+    assert log["output_tokens"] == 40
+    assert log["cost_usd"] > 0
+    assert _reservation_count() == 0

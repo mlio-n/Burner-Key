@@ -1,17 +1,33 @@
-"""Mock AI upstream server supporting both Anthropic & OpenAI formats (Owner: Muzaffer)."""
+"""Mock AI upstream server supporting OpenAI SSE streaming and non-streaming responses."""
 
 from __future__ import annotations
 
+import asyncio
+import json
+import math
 import os
-import random
+import re
 import time
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-app = FastAPI(title="Burner Key Mock Upstream (Anthropic & OpenAI)", version="0.2.0")
+app = FastAPI(title="Burner Key Mock Upstream (OpenAI & Anthropic)", version="0.1.0")
+
+_DEFAULT_ANTHROPIC_MODEL = "claude-haiku-5-5"
+_DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+
+
+def _stream_delay_seconds() -> float:
+    raw = (os.getenv("BURNER_MOCK_STREAM_DELAY_MS") or "20").strip()
+    try:
+        ms = max(0.0, float(raw))
+    except ValueError:
+        ms = 20.0
+    return ms / 1000.0
 
 
 def _extract_last_user_text(messages: list[dict[str, Any]]) -> str:
@@ -26,6 +42,10 @@ def _extract_last_user_text(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
+def _estimate_tokens(text: str, minimum: int = 16) -> int:
+    return max(minimum, math.ceil(len(text) / 4))
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     """Return mock server health."""
@@ -34,32 +54,28 @@ def health() -> dict[str, str]:
 
 @app.post("/v1/messages")
 async def mock_anthropic_messages(request: Request) -> JSONResponse:
-    """Return a realistic Anthropic /v1/messages response with randomized token usage."""
+    """Return a deterministic Anthropic /v1/messages response."""
     body: dict[str, Any] = await request.json()
-    model = str(body.get("model") or "claude-3-5-haiku-20241022")
+    model = str(body.get("model") or _DEFAULT_ANTHROPIC_MODEL)
     messages = body.get("messages") or []
 
     last_user_text = _extract_last_user_text(messages)
     preview = last_user_text[:100] + ("..." if len(last_user_text) > 100 else "")
-    input_tokens = random.randint(150, 450)
-    output_tokens = random.randint(200, 600)
+    reply_text = (
+        f"[Mock Upstream • {model}] Request reached proxy safely. "
+        f'Prompt summary: "{preview or "Empty message"}"'
+    )
+    input_tokens = _estimate_tokens(last_user_text, minimum=120)
+    output_tokens = _estimate_tokens(reply_text, minimum=64)
 
     return JSONResponse(
         status_code=200,
         content={
-            "id": f"msg_fake_{uuid.uuid4().hex[:16]}",
+            "id": f"msg_mock_{uuid.uuid4().hex[:16]}",
             "type": "message",
             "role": "assistant",
             "model": model,
-            "content": [
-                {
-                    "type": "text",
-                    "text": (
-                        f"[Mock Upstream • {model}] İsteğiniz proxy üzerinden güvenle ulaştı. "
-                        f"Sorunuzun özeti: \"{preview or 'Boş mesaj'}\""
-                    ),
-                }
-            ],
+            "content": [{"type": "text", "text": reply_text}],
             "stop_reason": "end_turn",
             "stop_sequence": None,
             "usage": {
@@ -71,42 +87,84 @@ async def mock_anthropic_messages(request: Request) -> JSONResponse:
 
 
 @app.post("/v1/chat/completions")
-async def mock_openai_chat_completions(request: Request) -> JSONResponse:
-    """Return a realistic OpenAI /v1/chat/completions response with randomized token usage."""
+async def mock_openai_chat_completions(request: Request) -> Response:
+    """Return OpenAI-compatible JSON or real SSE chunks for /v1/chat/completions."""
     body: dict[str, Any] = await request.json()
-    model = str(body.get("model") or "gpt-4o-mini")
+    model = str(body.get("model") or _DEFAULT_OPENAI_MODEL)
     messages = body.get("messages") or []
+    want_stream = body.get("stream") is True
+    stream_opts = body.get("stream_options")
+    include_usage = isinstance(stream_opts, dict) and bool(stream_opts.get("include_usage"))
 
     last_user_text = _extract_last_user_text(messages)
     preview = last_user_text[:100] + ("..." if len(last_user_text) > 100 else "")
-    prompt_tokens = random.randint(120, 380)
-    completion_tokens = random.randint(160, 480)
+    reply_text = (
+        f"[Mock Upstream • {model}] OpenAI request processed via proxy. "
+        f'Prompt summary: "{preview or "Empty message"}"'
+    )
+    prompt_tokens = _estimate_tokens(last_user_text, minimum=100)
+    completion_tokens = _estimate_tokens(reply_text, minimum=64)
 
-    return JSONResponse(
-        status_code=200,
-        content={
-            "id": f"chatcmpl-mock-{uuid.uuid4().hex[:12]}",
-            "object": "chat.completion",
-            "created": int(time.time()),
-            "model": model,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": (
-                            f"[Mock Upstream • {model}] OpenAI uyumlu isteğiniz proxy üzerinden işlendi. "
-                            f"Sorunuzun özeti: \"{preview or 'Boş mesaj'}\""
-                        ),
-                    },
-                    "finish_reason": "stop",
-                }
-            ],
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
+    if not want_stream:
+        return JSONResponse(
+            status_code=200,
+            content={
+                "id": f"chatcmpl-mock-{uuid.uuid4().hex[:12]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": reply_text},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                },
             },
+        )
+
+    chunk_id = f"chatcmpl-mock-{uuid.uuid4().hex[:12]}"
+    created = int(time.time())
+    delay = _stream_delay_seconds()
+    pieces = re.findall(r"\S+\s*|\s+", reply_text)
+
+    async def _stream_events() -> AsyncIterator[str]:
+        base = {
+            "id": chunk_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+        }
+        yield (
+            f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': ''}, 'finish_reason': None}]})}\n\n"
+        )
+        for piece in pieces:
+            if delay > 0:
+                await asyncio.sleep(delay)
+            yield (
+                f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {'content': piece}, 'finish_reason': None}]})}\n\n"
+            )
+        yield (
+            f"data: {json.dumps({**base, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]})}\n\n"
+        )
+        if include_usage:
+            yield (
+                f"data: {json.dumps({**base, 'choices': [], 'usage': {'prompt_tokens': prompt_tokens, 'completion_tokens': completion_tokens, 'total_tokens': prompt_tokens + completion_tokens}})}\n\n"
+            )
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        _stream_events(),
+        status_code=200,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
         },
     )
 
@@ -115,4 +173,4 @@ if __name__ == "__main__":
     import uvicorn
 
     port = int(os.getenv("MOCK_UPSTREAM_PORT") or os.getenv("FAKE_CLAUDE_PORT", "8001"))
-    uvicorn.run("mock_upstream:app", host="127.0.0.1", port=port, reload=True)
+    uvicorn.run("mock_upstream:app", host="127.0.0.1", port=port, reload=False)
