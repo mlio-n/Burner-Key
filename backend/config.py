@@ -21,7 +21,7 @@ class ConfigError(ValueError):
     """Raised when required configuration is missing or invalid."""
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class Settings:
     """Validated runtime settings for Burner Key."""
 

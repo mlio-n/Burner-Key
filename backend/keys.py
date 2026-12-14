@@ -8,7 +8,7 @@ import sqlite3
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +75,7 @@ def get_db() -> Iterator[sqlite3.Connection]:
 
 
 def _now_utc() -> datetime:
-    return datetime.now(UTC)
+    return datetime.now(timezone.utc)
 
 
 def _mask_key(raw_key: str) -> str:
@@ -180,7 +180,7 @@ def _compute_status(row: sqlite3.Row, now: datetime | None = None) -> str:
         return "revoked"
     expires_at = datetime.fromisoformat(row["expires_at"])
     if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=UTC)
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
     if current >= expires_at:
         return "expired"
     if float(row["spent_usd"]) >= float(row["budget_limit_usd"]):
@@ -269,7 +269,7 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
 
         expires_at = datetime.fromisoformat(row["expires_at"])
         if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=UTC)
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
         if _now_utc() >= expires_at:
             msg = "Burner key has expired."
             _log_request(conn, row["id"], row["name"], model, 401, msg)
