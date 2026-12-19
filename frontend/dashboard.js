@@ -10,6 +10,8 @@ import {
   clearLogs,
   createKey,
   createMasterKey,
+  deleteInactiveKeys,
+  deleteKey,
   deleteMasterKey,
   downloadLogsCsv,
   fetchAdminMe,
@@ -121,6 +123,8 @@ const state = {
   vaultActionError: "",
   vaultErrorTimer: null,
   editingKeyId: null,
+  deleteModalState: null, // { mode: "single", key } | { mode: "bulk", count, hasSpend }
+  deletingKeys: false,
   providers: [],
   publicUrl: "http://127.0.0.1:8000",
   plan: "community",
@@ -342,6 +346,7 @@ function renderShell(root) {
             <h2 data-i18n="keys.title">Anahtarlar</h2>
             <div class="panel-actions">
               <button id="revokeAllBtn" type="button" class="btn-revoke-all" hidden>Tümünü İptal Et</button>
+              <button id="clearInactiveBtn" type="button" class="btn-clear-inactive" hidden></button>
               <div id="keyFilter" class="seg" role="group" aria-label="Anahtar filtresi">
                 <button type="button" data-val="active" aria-pressed="true"><span data-i18n="keys.filterActive">Aktif</span> <span class="seg-count" id="countActive">0</span></button>
                 <button type="button" data-val="all" aria-pressed="false"><span data-i18n="keys.filterAll">Tümü</span> <span class="seg-count" id="countAll">0</span></button>
@@ -850,9 +855,15 @@ function statusCell(k) {
   return `<span class="${cls}">${escapeHtml(label)}</span>`;
 }
 
+function isDeletableKey(k) {
+  return Boolean(k && (k.is_revoked || k.status === "expired"));
+}
+
 function burnButton(k) {
-  if (k.is_revoked) {
-    return `<button class="burn" type="button" disabled>${escapeHtml(t("keys.burned"))}</button>`;
+  if (isDeletableKey(k)) {
+    return `<button class="btn-del-key" type="button" data-delete-key-id="${k.id}" aria-label="${escapeHtml(
+      t("keys.deleteAria", { name: k.name })
+    )}">${CLEAR_ICON}<span>${escapeHtml(t("keys.delete"))}</span></button>`;
   }
   if (state.burningId === k.id) {
     return `<button class="burn confirm" type="button" disabled>${escapeHtml(t("keys.burning"))}</button>`;
@@ -1151,11 +1162,21 @@ function syncRevokeAllBtn() {
   }
 }
 
+function syncClearInactiveBtn() {
+  const btn = document.getElementById("clearInactiveBtn");
+  if (!btn) return;
+  const count = state.keys.filter(isDeletableKey).length;
+  btn.hidden = state.filter !== "all" || count === 0;
+  btn.disabled = state.deletingKeys;
+  btn.textContent = t("keys.clearInactiveCount", { count });
+}
+
 function renderKeys() {
   const activeCount = state.keys.filter((k) => k.status === "active").length;
   document.getElementById("countActive").textContent = activeCount;
   document.getElementById("countAll").textContent = state.keys.length;
   syncRevokeAllBtn();
+  syncClearInactiveBtn();
 
   const tbody = document.getElementById("keysTableBody");
   const list = sortedKeys();
@@ -1379,6 +1400,30 @@ function renderEditModal() {
             <button id="saveEditKeyBtn" type="submit" class="btn-primary" data-i18n="edit.save">Save Changes</button>
           </div>
         </form>
+      </div>
+    </div>
+
+    <div id="confirmDeleteModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="delModalTitle" hidden>
+      <div class="modal-dialog">
+        <header class="modal-head">
+          <div>
+            <h2 id="delModalTitle">Delete Key</h2>
+          </div>
+          <button id="closeDelModalBtn" class="icon-btn" type="button" data-i18n-aria="drawer.close" data-i18n-title="drawer.close" aria-label="Close" title="Close (Esc)">
+            <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </header>
+        <div class="modal-body">
+          <p id="delModalBody" class="del-modal-text"></p>
+          <p id="delModalWarn" class="del-warn-box" hidden></p>
+          <p id="delModalError" class="form-error" hidden></p>
+          <div class="modal-foot">
+            <button id="cancelDelModalBtn" type="button" class="btn-secondary" data-i18n="edit.cancel">Cancel</button>
+            <button id="confirmDelBtn" type="button" class="btn-danger">Delete Permanently</button>
+          </div>
+        </div>
       </div>
     </div>
   `;
@@ -2373,6 +2418,92 @@ Model    : ${sampleModel}
     }
   });
 
+  const delModal = document.getElementById("confirmDeleteModal");
+  const delTitleEl = document.getElementById("delModalTitle");
+  const delBodyEl = document.getElementById("delModalBody");
+  const delWarnEl = document.getElementById("delModalWarn");
+  const delErrEl = document.getElementById("delModalError");
+  const confirmDelBtn = document.getElementById("confirmDelBtn");
+
+  function isDelModalOpen() {
+    return delModal ? !delModal.hidden : false;
+  }
+
+  function closeDelModal() {
+    state.deleteModalState = null;
+    if (delModal) delModal.hidden = true;
+    if (delErrEl) delErrEl.hidden = true;
+  }
+
+  function openSingleDeleteModal(k) {
+    if (!delModal || !k || !isDeletableKey(k)) return;
+    state.deleteModalState = { mode: "single", key: k };
+    delTitleEl.textContent = t("delModal.titleSingle");
+    delBodyEl.textContent = t("delModal.bodySingle", {
+      id: String(k.id).padStart(3, "0"),
+      name: k.name,
+    });
+    const hasHistory = Number(k.spent_usd || 0) > 0 || Number(k.request_count || 0) > 0;
+    delWarnEl.textContent = t("delModal.spendWarn");
+    delWarnEl.hidden = !hasHistory;
+    delErrEl.hidden = true;
+    confirmDelBtn.textContent = t("delModal.confirm");
+    confirmDelBtn.disabled = false;
+    delModal.hidden = false;
+  }
+
+  function openBulkDeleteModal() {
+    const inactive = state.keys.filter(isDeletableKey);
+    if (!delModal || !inactive.length) return;
+    const hasHistory = inactive.some(
+      (k) => Number(k.spent_usd || 0) > 0 || Number(k.request_count || 0) > 0
+    );
+    state.deleteModalState = { mode: "bulk", count: inactive.length, hasHistory };
+    delTitleEl.textContent = t("delModal.titleBulk");
+    delBodyEl.textContent = t("delModal.bodyBulk", { count: inactive.length });
+    delWarnEl.textContent = t("delModal.spendWarnBulk");
+    delWarnEl.hidden = !hasHistory;
+    delErrEl.hidden = true;
+    confirmDelBtn.textContent = t("delModal.confirm");
+    confirmDelBtn.disabled = false;
+    delModal.hidden = false;
+  }
+
+  document.getElementById("closeDelModalBtn")?.addEventListener("click", closeDelModal);
+  document.getElementById("cancelDelModalBtn")?.addEventListener("click", closeDelModal);
+  delModal?.addEventListener("click", (e) => {
+    if (e.target === delModal) closeDelModal();
+  });
+
+  document.getElementById("clearInactiveBtn")?.addEventListener("click", openBulkDeleteModal);
+
+  confirmDelBtn?.addEventListener("click", async () => {
+    const ctx = state.deleteModalState;
+    if (!ctx || state.deletingKeys) return;
+    state.deletingKeys = true;
+    delErrEl.hidden = true;
+    confirmDelBtn.disabled = true;
+    confirmDelBtn.textContent = t("delModal.deleting");
+    syncClearInactiveBtn();
+    try {
+      if (ctx.mode === "single") {
+        await deleteKey(ctx.key.id);
+      } else {
+        await deleteInactiveKeys();
+      }
+      closeDelModal();
+      await refresh();
+    } catch (err) {
+      delErrEl.textContent = localizeErrorMessage(err?.message) || t("delModal.errDelete");
+      delErrEl.hidden = false;
+    } finally {
+      state.deletingKeys = false;
+      confirmDelBtn.disabled = false;
+      confirmDelBtn.textContent = t("delModal.confirm");
+      syncClearInactiveBtn();
+    }
+  });
+
   document.getElementById("keysTableBody").addEventListener("click", async (e) => {
     const tplBtn = e.target.closest("button[data-template]");
     if (tplBtn && !tplBtn.disabled) {
@@ -2418,6 +2549,13 @@ Model    : ${sampleModel}
       const allBtn = document.querySelector('#keyFilter button[data-val="all"]');
       allBtn.click();
       allBtn.focus();
+      return;
+    }
+
+    const delKeyBtn = e.target.closest("button[data-delete-key-id]");
+    if (delKeyBtn) {
+      const row = state.keys.find((k) => k.id === Number(delKeyBtn.dataset.deleteKeyId));
+      if (row) openSingleDeleteModal(row);
       return;
     }
 
@@ -2494,6 +2632,10 @@ Model    : ${sampleModel}
 
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    if (isDelModalOpen()) {
+      closeDelModal();
+      return;
+    }
     if (isEditModalOpen()) {
       closeEditModal();
       return;
@@ -2604,6 +2746,7 @@ Model    : ${sampleModel}
     const wasAuthed = state.authenticated;
     state.authenticated = false;
     stopPolling();
+    closeDelModal();
     closeEditModal();
     closeDrawer();
     state.keys = [];
@@ -2735,6 +2878,7 @@ Model    : ${sampleModel}
     renderVaults();
     syncCustomControls();
     syncRevokeAllBtn();
+    syncClearInactiveBtn();
     renderConfigSnippet();
   });
 

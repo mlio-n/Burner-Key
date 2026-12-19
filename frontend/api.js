@@ -122,6 +122,18 @@ export function revokeKey(id) {
   });
 }
 
+export function deleteKey(id) {
+  return requestJson(`/admin/keys/${id}`, {
+    method: "DELETE",
+  });
+}
+
+export function deleteInactiveKeys() {
+  return requestJson("/admin/keys/inactive", {
+    method: "DELETE",
+  });
+}
+
 export function fetchLogs(limit = 30) {
   return requestJson(`/admin/logs?limit=${limit}`);
 }

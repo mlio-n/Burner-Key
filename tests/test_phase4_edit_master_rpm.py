@@ -527,6 +527,21 @@ def test_duplicate_key_names_and_permanent_clear_logs(tmp_path: Path) -> None:
         )
         assert dup_patch.status_code == 409
 
+        # Revoking Alpha Key frees its name for reuse
+        revoked = client.post(f"/admin/keys/{k1_id}/revoke", headers=_auth_headers())
+        assert revoked.status_code == 200
+        reused = client.post(
+            "/admin/keys",
+            headers=_auth_headers(),
+            json={
+                "name": "Alpha Key",
+                "budget_limit_usd": 1.0,
+                "ttl_minutes": 60,
+                "allowed_models": ["*"],
+            },
+        )
+        assert reused.status_code == 201
+
         # Seed spend/log row and verify DELETE /admin/logs clears logs without touching key balance
         with get_db() as conn:
             conn.execute(
@@ -551,4 +566,98 @@ def test_duplicate_key_names_and_permanent_clear_logs(tmp_path: Path) -> None:
         alpha = next(k for k in keys if k["id"] == k1_id)
         assert alpha["spent_usd"] == 0.25
         assert alpha["request_count"] == 3
+
+
+def test_delete_single_and_bulk_inactive_keys(tmp_path: Path) -> None:
+    app = create_app(_make_settings(tmp_path))
+    with TestClient(app) as client:
+        assert client.delete("/admin/keys/1").status_code == 401
+        assert client.delete("/admin/keys/inactive").status_code == 401
+
+        active_res = client.post(
+            "/admin/keys",
+            headers=_auth_headers(),
+            json={
+                "name": "Active Key",
+                "project_tag": "live-proj",
+                "budget_limit_usd": 1.0,
+                "ttl_minutes": 60,
+                "allowed_models": ["*"],
+            },
+        )
+        revoked_res = client.post(
+            "/admin/keys",
+            headers=_auth_headers(),
+            json={
+                "name": "Revoked Key",
+                "project_tag": "gone-proj",
+                "budget_limit_usd": 1.0,
+                "ttl_minutes": 60,
+                "allowed_models": ["*"],
+            },
+        )
+        expired_res = client.post(
+            "/admin/keys",
+            headers=_auth_headers(),
+            json={
+                "name": "Expired Key",
+                "project_tag": "old-proj",
+                "budget_limit_usd": 1.0,
+                "ttl_minutes": 60,
+                "allowed_models": ["*"],
+            },
+        )
+        assert active_res.status_code == 201
+        assert revoked_res.status_code == 201
+        assert expired_res.status_code == 201
+
+        active_id = active_res.json()["id"]
+        revoked_id = revoked_res.json()["id"]
+        expired_id = expired_res.json()["id"]
+
+        # Active key cannot be deleted
+        assert client.delete(f"/admin/keys/{active_id}", headers=_auth_headers()).status_code == 409
+
+        # Revoke one, expire the other, and attach request_logs + reservations
+        assert client.post(f"/admin/keys/{revoked_id}/revoke", headers=_auth_headers()).status_code == 200
+        past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()  # noqa: UP017
+        now_iso = datetime.now(timezone.utc).isoformat()  # noqa: UP017
+        with get_db() as conn:
+            conn.execute("UPDATE burner_keys SET expires_at = ? WHERE id = ?", (past, expired_id))
+            for kid in (revoked_id, expired_id):
+                conn.execute(
+                    """
+                    INSERT INTO request_logs (burner_key_id, burner_key_name, model, status_code, created_at)
+                    VALUES (?, 'test', 'gpt-4o-mini', 200, ?)
+                    """,
+                    (kid, now_iso),
+                )
+                conn.execute(
+                    "INSERT INTO reservations (burner_key_id, amount_usd, created_at) VALUES (?, 0.01, 1.0)",
+                    (kid,),
+                )
+
+        # Single delete removes revoked key, its logs, and empty project disappears from analytics
+        del_one = client.delete(f"/admin/keys/{revoked_id}", headers=_auth_headers())
+        assert del_one.status_code == 200
+        assert del_one.json() == {"deleted": True, "id": revoked_id}
+        projects = {
+            p["project_tag"]
+            for p in client.get("/admin/analytics/projects", headers=_auth_headers()).json()
+        }
+        assert "gone-proj" not in projects
+        assert "old-proj" in projects
+        assert "live-proj" in projects
+
+        # Bulk delete removes expired key while keeping active key untouched
+        del_bulk = client.delete("/admin/keys/inactive", headers=_auth_headers())
+        assert del_bulk.status_code == 200
+        assert del_bulk.json()["deleted"] == 1
+        assert del_bulk.json()["ids"] == [expired_id]
+
+        remaining_ids = [k["id"] for k in client.get("/admin/keys", headers=_auth_headers()).json()]
+        assert remaining_ids == [active_id]
+        assert client.get("/admin/logs", headers=_auth_headers()).json() == []
+        assert client.delete(f"/admin/keys/{revoked_id}", headers=_auth_headers()).status_code == 404
+
 

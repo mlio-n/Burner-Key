@@ -1198,7 +1198,7 @@ def create_key(payload: CreateKeyRequest) -> CreateKeyOut:
 
         cleaned_name = payload.name.strip()
         existing = conn.execute(
-            "SELECT id FROM burner_keys WHERE LOWER(TRIM(name)) = LOWER(?)",
+            "SELECT id FROM burner_keys WHERE LOWER(TRIM(name)) = LOWER(?) AND is_revoked = 0",
             (cleaned_name,),
         ).fetchone()
         if existing:
@@ -1339,7 +1339,10 @@ def update_key(key_id: int, payload: UpdateKeyRequest) -> KeySummaryOut:
             raise HTTPException(status_code=400, detail="Key label cannot be empty.")
 
         dup = conn.execute(
-            "SELECT id FROM burner_keys WHERE LOWER(TRIM(name)) = LOWER(?) AND id != ?",
+            """
+            SELECT id FROM burner_keys
+            WHERE LOWER(TRIM(name)) = LOWER(?) AND id != ? AND is_revoked = 0
+            """,
             (new_name, key_id),
         ).fetchone()
         if dup:
@@ -1425,6 +1428,62 @@ def revoke_key(key_id: int) -> KeySummaryOut:
             (key_id,),
         ).fetchone()
     return _row_to_summary(updated)
+
+
+@router.delete("/keys/inactive")
+def delete_inactive_keys() -> dict[str, Any]:
+    """Permanently delete all revoked and expired burner keys and their related logs."""
+    now = _now_utc()
+    with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            "SELECT id, is_revoked, expires_at FROM burner_keys"
+        ).fetchall()
+        inactive_ids = [
+            int(r["id"])
+            for r in rows
+            if bool(r["is_revoked"]) or now >= _parse_utc_iso(str(r["expires_at"]))
+        ]
+        if not inactive_ids:
+            return {"deleted": 0, "ids": []}
+        placeholders = ",".join("?" for _ in inactive_ids)
+        conn.execute(
+            f"DELETE FROM request_logs WHERE burner_key_id IN ({placeholders})",
+            inactive_ids,
+        )
+        conn.execute(
+            f"DELETE FROM reservations WHERE burner_key_id IN ({placeholders})",
+            inactive_ids,
+        )
+        conn.execute(
+            f"DELETE FROM burner_keys WHERE id IN ({placeholders})",
+            inactive_ids,
+        )
+    return {"deleted": len(inactive_ids), "ids": inactive_ids}
+
+
+@router.delete("/keys/{key_id}")
+def delete_key(key_id: int) -> dict[str, Any]:
+    """Permanently delete one revoked or expired burner key and its related logs."""
+    now = _now_utc()
+    with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT id, is_revoked, expires_at FROM burner_keys WHERE id = ?",
+            (key_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Burner key not found.")
+        is_inactive = bool(row["is_revoked"]) or now >= _parse_utc_iso(str(row["expires_at"]))
+        if not is_inactive:
+            raise HTTPException(
+                status_code=409,
+                detail="Revoke the key before deleting it.",
+            )
+        conn.execute("DELETE FROM request_logs WHERE burner_key_id = ?", (key_id,))
+        conn.execute("DELETE FROM reservations WHERE burner_key_id = ?", (key_id,))
+        conn.execute("DELETE FROM burner_keys WHERE id = ?", (key_id,))
+    return {"deleted": True, "id": key_id}
 
 
 @router.delete("/logs")
