@@ -10,15 +10,18 @@ import math
 import re
 import secrets
 import sqlite3
+import threading
 import time
+from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
 from cryptography.fernet import Fernet, InvalidToken
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 
 from auth import require_admin
@@ -81,6 +84,65 @@ def get_db() -> Iterator[sqlite3.Connection]:
 
 def _now_utc() -> datetime:
     return datetime.now(timezone.utc)  # noqa: UP017
+
+
+def _parse_utc_iso(raw: str) -> datetime:
+    """Parse an ISO-8601 timestamp into a timezone-aware UTC datetime."""
+    cleaned = raw.strip().replace("Z", "+00:00")
+    dt = datetime.fromisoformat(cleaned)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)  # noqa: UP017
+    return dt.astimezone(timezone.utc)  # noqa: UP017
+
+
+class KeyRpmLimiter:
+    """Thread-safe in-memory 60-second sliding window RPM limiter per burner key."""
+
+    def __init__(self, window_seconds: float = 60.0) -> None:
+        self._window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._hits: dict[tuple[str, int], deque[float]] = {}
+
+    def check_and_record(self, db_key: str, key_id: int, rpm_limit: int) -> tuple[bool, int]:
+        """Allow and record a request if under rpm_limit, else return (False, retry_after_sec)."""
+        if rpm_limit <= 0:
+            return False, max(1, math.ceil(self._window_seconds))
+        now = time.monotonic()
+        cutoff = now - self._window_seconds
+        bucket_key = (db_key, key_id)
+        with self._lock:
+            dq = self._hits.get(bucket_key)
+            if dq is None:
+                dq = deque()
+                self._hits[bucket_key] = dq
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= rpm_limit:
+                retry_after = max(1, math.ceil(self._window_seconds - (now - dq[0])))
+                return False, retry_after
+            dq.append(now)
+            return True, 0
+
+    def reset(self, db_key: str | None = None) -> None:
+        """Clear recorded RPM timestamps for one DB path or all DB paths."""
+        with self._lock:
+            if db_key is None:
+                self._hits.clear()
+            else:
+                stale = [k for k in self._hits if k[0] == db_key]
+                for k in stale:
+                    del self._hits[k]
+
+
+_RPM_LIMITER = KeyRpmLimiter(window_seconds=60.0)
+
+
+def reset_rpm_limiter(db_path: Path | None = None) -> None:
+    """Clear in-memory RPM buckets (used on init_db and tests)."""
+    if db_path is None:
+        _RPM_LIMITER.reset()
+    else:
+        _RPM_LIMITER.reset(str(db_path.resolve()))
 
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -159,6 +221,7 @@ def init_db() -> None:
                 spent_usd REAL NOT NULL DEFAULT 0.0,
                 request_count INTEGER NOT NULL DEFAULT 0,
                 max_requests INTEGER DEFAULT NULL,
+                rpm_limit INTEGER DEFAULT NULL,
                 project_tag TEXT DEFAULT NULL,
                 owner_email TEXT DEFAULT NULL,
                 alert_80_sent INTEGER NOT NULL DEFAULT 0,
@@ -213,6 +276,10 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE burner_keys ADD COLUMN max_requests INTEGER DEFAULT NULL"
             )
+        if "rpm_limit" not in cols:
+            conn.execute(
+                "ALTER TABLE burner_keys ADD COLUMN rpm_limit INTEGER DEFAULT NULL"
+            )
         if "project_tag" not in cols:
             conn.execute(
                 "ALTER TABLE burner_keys ADD COLUMN project_tag TEXT DEFAULT NULL"
@@ -261,6 +328,7 @@ def init_db() -> None:
                 )
 
         settings = get_settings()
+        reset_rpm_limiter(settings.db_path)
         existing_masters = conn.execute("SELECT COUNT(*) FROM master_keys").fetchone()[0]
         if existing_masters == 0 and settings.enable_mock_vault:
             default_upstream = settings.mock_upstream_url
@@ -301,6 +369,12 @@ def _normalize_optional_text(raw: str | None) -> str | None:
 def _row_max_requests(row: sqlite3.Row) -> int | None:
     """Safely read optional max_requests column from a sqlite3.Row."""
     raw = _row_get(row, "max_requests")
+    return int(raw) if raw is not None else None
+
+
+def _row_rpm_limit(row: sqlite3.Row) -> int | None:
+    """Safely read optional rpm_limit column from a sqlite3.Row."""
+    raw = _row_get(row, "rpm_limit")
     return int(raw) if raw is not None else None
 
 
@@ -376,18 +450,20 @@ def _estimate_request_cost(row: sqlite3.Row, model: str) -> float:
     return calculate_cost(model, *DEFAULT_ESTIMATE_TOKENS)
 
 
-def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]:
-    """Validate a burner key for a target model.
+def check_key_detailed(
+    key: str, model: str
+) -> tuple[int | None, int | None, str | None, int | None]:
+    """Validate a burner key for a target model with optional Retry-After seconds.
 
     Returns:
-        (key_id, None, None) if valid.
-        (None, status_code, error_message) if invalid (401/402/403).
+        (key_id, None, None, None) if valid.
+        (None, status_code, error_message, retry_after) if invalid (401/402/403/429).
     """
     cleaned_key = (key or "").strip()
     if not cleaned_key:
         with get_db() as conn:
             _log_request(conn, None, None, model, 401, "Missing API key.")
-        return None, 401, "Missing burner API key."
+        return None, 401, "Missing burner API key.", None
 
     with get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")  # lock: check + reserve must be one atomic step
@@ -395,7 +471,7 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
 
         if not row:
             _log_request(conn, None, None, model, 401, "Invalid burner API key.")
-            return None, 401, "Invalid burner API key."
+            return None, 401, "Invalid burner API key.", None
 
         if bool(row["is_revoked"]):
             msg = "Burner key has been revoked."
@@ -409,11 +485,9 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
                 project_tag=_row_get(row, "project_tag"),
                 owner_email=_row_get(row, "owner_email"),
             )
-            return None, 401, msg
+            return None, 401, msg, None
 
-        expires_at = datetime.fromisoformat(row["expires_at"])
-        if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)  # noqa: UP017
+        expires_at = _parse_utc_iso(str(row["expires_at"]))
         if _now_utc() >= expires_at:
             msg = "Burner key has expired."
             _log_request(
@@ -426,7 +500,7 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
                 project_tag=_row_get(row, "project_tag"),
                 owner_email=_row_get(row, "owner_email"),
             )
-            return None, 401, msg
+            return None, 401, msg, None
 
         allowed_models = json.loads(row["allowed_models"])
         if "*" not in allowed_models and model not in allowed_models:
@@ -441,7 +515,7 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
                 project_tag=_row_get(row, "project_tag"),
                 owner_email=_row_get(row, "owner_email"),
             )
-            return None, 403, msg
+            return None, 403, msg, None
 
         spent = float(row["spent_usd"])
         budget = float(row["budget_limit_usd"])
@@ -468,7 +542,7 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
                 project_tag=_row_get(row, "project_tag"),
                 owner_email=_row_get(row, "owner_email"),
             )
-            return None, 402, msg
+            return None, 402, msg, None
 
         budget_cap = budget / 4.0  # a single reservation never holds more than 25% of the budget
         estimate = min(_estimate_request_cost(row, model), budget_cap)
@@ -487,13 +561,44 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
                 project_tag=_row_get(row, "project_tag"),
                 owner_email=_row_get(row, "owner_email"),
             )
-            return None, 402, msg
+            return None, 402, msg, None
+
+        rpm_limit = _row_rpm_limit(row)
+        if rpm_limit is not None:
+            db_key = str(_get_db_path().resolve())
+            allowed, retry_after = _RPM_LIMITER.check_and_record(
+                db_key, int(row["id"]), rpm_limit
+            )
+            if not allowed:
+                msg = f"Burner key rate limit exceeded ({rpm_limit} RPM)."
+                _log_request(
+                    conn,
+                    row["id"],
+                    row["name"],
+                    model,
+                    429,
+                    msg,
+                    project_tag=_row_get(row, "project_tag"),
+                    owner_email=_row_get(row, "owner_email"),
+                )
+                return None, 429, msg, retry_after
 
         conn.execute(
             "INSERT INTO reservations (burner_key_id, amount_usd, created_at) VALUES (?, ?, ?)",
             (row["id"], estimate, now_ts),
         )
-        return int(row["id"]), None, None
+        return int(row["id"]), None, None, None
+
+
+def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]:
+    """Validate a burner key for a target model.
+
+    Returns:
+        (key_id, None, None) if valid.
+        (None, status_code, error_message) if invalid (401/402/403/429).
+    """
+    key_id, status_code, err_msg, _retry_after = check_key_detailed(key, model)
+    return key_id, status_code, err_msg
 
 
 def get_upstream_target(key_id: int) -> dict[str, str]:
@@ -726,17 +831,37 @@ class MasterKeyOut(BaseModel):
     created_at: str
 
 
+class MasterKeyTestOut(BaseModel):
+    ok: bool
+    latency_ms: int
+    detail: str
+
+
 class CreateKeyRequest(BaseModel):
     master_key_id: int | None = None
     name: str = Field(..., min_length=1, max_length=120)
     budget_limit_usd: float = Field(default=0.05, gt=0)
     ttl_minutes: int = Field(default=60, ge=1, le=43200)
     max_requests: int | None = Field(default=None, ge=1, le=1_000_000)
+    rpm_limit: int | None = Field(default=None, ge=1, le=100_000)
     project_tag: str | None = Field(default=None, max_length=80)
     owner_email: str | None = Field(default=None, max_length=160)
     allowed_models: list[str] = Field(
         default_factory=lambda: ["claude-haiku-5-5"], min_length=1
     )
+
+
+class UpdateKeyRequest(BaseModel):
+    label: str | None = Field(default=None, min_length=1, max_length=120)
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    max_budget: float | None = Field(default=None, gt=0)
+    budget_limit_usd: float | None = Field(default=None, gt=0)
+    add_budget: float | None = Field(default=None, gt=0)
+    expires_at: str | None = Field(default=None, max_length=64)
+    extend_hours: float | None = Field(default=None, gt=0, le=720)
+    max_requests: int | None = Field(default=None, ge=1, le=1_000_000)
+    rpm_limit: int | None = Field(default=None, ge=1, le=100_000)
+    project_tag: str | None = Field(default=None, max_length=80)
 
 
 class KeySummaryOut(BaseModel):
@@ -753,6 +878,7 @@ class KeySummaryOut(BaseModel):
     spent_usd: float
     request_count: int
     max_requests: int | None = None
+    rpm_limit: int | None = None
     expires_at: str
     is_revoked: bool
     status: str
@@ -818,6 +944,7 @@ def _row_to_summary(row: sqlite3.Row) -> KeySummaryOut:
         spent_usd=round(float(row["spent_usd"]), 6),
         request_count=int(row["request_count"]),
         max_requests=_row_max_requests(row),
+        rpm_limit=_row_rpm_limit(row),
         expires_at=row["expires_at"],
         is_revoked=bool(row["is_revoked"]),
         status=_compute_status(row),
@@ -884,6 +1011,117 @@ def list_master_keys() -> list[MasterKeyOut]:
     with get_db() as conn:
         rows = conn.execute("SELECT * FROM master_keys ORDER BY id DESC").fetchall()
     return [_row_to_master_out(r) for r in rows]
+
+
+def _build_master_test_probe(
+    provider: str,
+    protocol: str,
+    base_url: str,
+    api_key: str,
+) -> tuple[str, dict[str, str], bool]:
+    """Build a lightweight GET probe URL and headers without exposing secrets."""
+    settings = get_settings()
+    clean_base = base_url.strip().rstrip("/")
+    if provider == "mock" or protocol == "mock":
+        mock_base = settings.mock_upstream_url.strip().rstrip("/")
+        return f"{mock_base}/health", {}, True
+
+    if protocol == "anthropic":
+        probe_url = (
+            f"{clean_base}/models"
+            if clean_base.endswith("/v1")
+            else f"{clean_base}/v1/models"
+        )
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+        }
+        return probe_url, headers, False
+
+    if clean_base.endswith("/models"):
+        probe_url = clean_base
+    elif clean_base.endswith(("/v1", "/openai", "/v1beta/openai")):
+        probe_url = f"{clean_base}/models"
+    else:
+        probe_url = f"{clean_base}/v1/models"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    return probe_url, headers, False
+
+
+@router.post("/master-keys/{master_id}/test", response_model=MasterKeyTestOut)
+async def test_master_key(master_id: int, request: Request) -> MasterKeyTestOut:
+    """Probe a stored Master Key's provider without leaking the raw secret."""
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM master_keys WHERE id = ?", (master_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Master key not found.")
+
+    provider = str(row["provider"])
+    preset = PROVIDER_PRESETS.get(provider, PROVIDER_PRESETS["custom"])
+    protocol = str(preset["protocol"])
+    base_url = str(row["base_url"])
+
+    try:
+        api_key = decrypt_secret(str(row["encrypted_api_key"]))
+    except RuntimeError:
+        return MasterKeyTestOut(
+            ok=False,
+            latency_ms=0,
+            detail="Master key could not be decrypted.",
+        )
+
+    probe_url, headers, is_mock = _build_master_test_probe(provider, protocol, base_url, api_key)
+    shared = getattr(request.app.state, "http_client", None)
+    owns_client = not (isinstance(shared, httpx.AsyncClient) and not shared.is_closed)
+    client = (
+        httpx.AsyncClient(timeout=10.0, follow_redirects=False) if owns_client else shared
+    )
+
+    started = time.perf_counter()
+    try:
+        res = await client.get(probe_url, headers=headers, timeout=10.0)
+        latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+    except httpx.TimeoutException:
+        latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+        return MasterKeyTestOut(
+            ok=False,
+            latency_ms=latency_ms,
+            detail="Connection timed out.",
+        )
+    except httpx.HTTPError:
+        latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+        return MasterKeyTestOut(
+            ok=False,
+            latency_ms=latency_ms,
+            detail="Upstream host is unreachable.",
+        )
+    finally:
+        if owns_client and not client.is_closed:
+            await client.aclose()
+
+    if 200 <= res.status_code < 300:
+        return MasterKeyTestOut(
+            ok=True,
+            latency_ms=latency_ms,
+            detail="Mock upstream reachable." if is_mock else "Connection verified.",
+        )
+    if res.status_code in (401, 403):
+        return MasterKeyTestOut(
+            ok=False,
+            latency_ms=latency_ms,
+            detail=f"Authentication failed (HTTP {res.status_code}).",
+        )
+    if res.status_code == 429:
+        return MasterKeyTestOut(
+            ok=False,
+            latency_ms=latency_ms,
+            detail="Upstream rate limit reached (HTTP 429).",
+        )
+    return MasterKeyTestOut(
+        ok=False,
+        latency_ms=latency_ms,
+        detail=f"Upstream returned HTTP {res.status_code}.",
+    )
 
 
 @router.delete("/master-keys/{master_id}")
@@ -955,11 +1193,11 @@ def create_key(payload: CreateKeyRequest) -> CreateKeyOut:
             """
             INSERT INTO burner_keys (
                 master_key_id, name, api_key, key_preview, allowed_models,
-                budget_limit_usd, spent_usd, request_count, max_requests,
+                budget_limit_usd, spent_usd, request_count, max_requests, rpm_limit,
                 project_tag, owner_email, alert_80_sent, alert_100_sent,
                 expires_at, is_revoked, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, 0.0, 0, ?, ?, ?, 0, 0, ?, 0, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 0.0, 0, ?, ?, ?, ?, 0, 0, ?, 0, ?)
             """,
             (
                 master_id,
@@ -969,6 +1207,7 @@ def create_key(payload: CreateKeyRequest) -> CreateKeyOut:
                 json.dumps(cleaned_models),
                 float(payload.budget_limit_usd),
                 payload.max_requests,
+                payload.rpm_limit,
                 project_tag,
                 owner_email,
                 expires_at,
@@ -1002,6 +1241,140 @@ def list_keys() -> list[KeySummaryOut]:
             """
         ).fetchall()
     return [_row_to_summary(r) for r in rows]
+
+
+@router.patch("/keys/{key_id}", response_model=KeySummaryOut)
+def update_key(key_id: int, payload: UpdateKeyRequest) -> KeySummaryOut:
+    """Update a non-revoked burner key (top-up budget, extend TTL, limits, label, project)."""
+    fields_set = payload.model_fields_set
+    has_abs_budget = (
+        "max_budget" in fields_set and payload.max_budget is not None
+    ) or ("budget_limit_usd" in fields_set and payload.budget_limit_usd is not None)
+    has_add_budget = "add_budget" in fields_set and payload.add_budget is not None
+    if has_abs_budget and has_add_budget:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide either max_budget or add_budget, not both.",
+        )
+
+    has_abs_expiry = "expires_at" in fields_set and payload.expires_at is not None
+    has_extend = "extend_hours" in fields_set and payload.extend_hours is not None
+    if has_abs_expiry and has_extend:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide either expires_at or extend_hours, not both.",
+        )
+
+    with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM burner_keys WHERE id = ?", (key_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Burner key not found.")
+        if bool(row["is_revoked"]):
+            raise HTTPException(
+                status_code=409, detail="Cannot edit a revoked burner key."
+            )
+
+        current_budget = float(row["budget_limit_usd"])
+        current_spent = float(row["spent_usd"])
+        current_expires_dt = _parse_utc_iso(str(row["expires_at"]))
+
+        new_budget = current_budget
+        if has_abs_budget:
+            raw_budget = (
+                payload.max_budget
+                if payload.max_budget is not None
+                else payload.budget_limit_usd
+            )
+            new_budget = round(float(raw_budget), 6)
+        elif has_add_budget:
+            new_budget = round(current_budget + float(payload.add_budget), 6)
+
+        if not math.isfinite(new_budget) or new_budget <= 0:
+            raise HTTPException(status_code=400, detail="Budget must be greater than zero.")
+        if new_budget + 1e-12 < current_spent:
+            raise HTTPException(
+                status_code=400,
+                detail="Budget limit cannot be lower than current spent_usd.",
+            )
+
+        new_expires_dt = current_expires_dt
+        if has_abs_expiry:
+            try:
+                new_expires_dt = _parse_utc_iso(str(payload.expires_at))
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400, detail="Invalid expires_at ISO-8601 timestamp."
+                ) from exc
+        elif has_extend:
+            base_dt = max(current_expires_dt, _now_utc())
+            new_expires_dt = base_dt + timedelta(hours=float(payload.extend_hours))
+
+        new_name = str(row["name"])
+        if "label" in fields_set and payload.label is not None:
+            new_name = payload.label.strip()
+        elif "name" in fields_set and payload.name is not None:
+            new_name = payload.name.strip()
+        if not new_name:
+            raise HTTPException(status_code=400, detail="Key label cannot be empty.")
+
+        new_max_requests = (
+            payload.max_requests if "max_requests" in fields_set else _row_max_requests(row)
+        )
+        new_rpm_limit = (
+            payload.rpm_limit if "rpm_limit" in fields_set else _row_rpm_limit(row)
+        )
+        new_project_tag = (
+            _normalize_optional_text(payload.project_tag)
+            if "project_tag" in fields_set
+            else _row_get(row, "project_tag")
+        )
+
+        new_alert_80 = int(_row_get(row, "alert_80_sent", 0) or 0)
+        new_alert_100 = int(_row_get(row, "alert_100_sent", 0) or 0)
+        if new_budget > current_budget or new_expires_dt > current_expires_dt:
+            usage_pct = (current_spent / new_budget) * 100.0 if new_budget > 0 else 100.0
+            if usage_pct < 80.0:
+                new_alert_80 = 0
+                new_alert_100 = 0
+            elif usage_pct < 100.0:
+                new_alert_100 = 0
+
+        conn.execute(
+            """
+            UPDATE burner_keys
+            SET name = ?,
+                budget_limit_usd = ?,
+                expires_at = ?,
+                max_requests = ?,
+                rpm_limit = ?,
+                project_tag = ?,
+                alert_80_sent = ?,
+                alert_100_sent = ?
+            WHERE id = ?
+            """,
+            (
+                new_name,
+                new_budget,
+                new_expires_dt.isoformat(),
+                new_max_requests,
+                new_rpm_limit,
+                new_project_tag,
+                new_alert_80,
+                new_alert_100,
+                key_id,
+            ),
+        )
+        updated = conn.execute(
+            """
+            SELECT bk.*, mk.name AS master_key_name, mk.provider AS provider
+            FROM burner_keys bk
+            LEFT JOIN master_keys mk ON bk.master_key_id = mk.id
+            WHERE bk.id = ?
+            """,
+            (key_id,),
+        ).fetchone()
+    return _row_to_summary(updated)
 
 
 @router.post("/keys/{key_id}/revoke", response_model=KeySummaryOut)

@@ -9,6 +9,7 @@ import {
   adminLogout,
   createKey,
   createMasterKey,
+  deleteMasterKey,
   downloadLogsCsv,
   fetchAdminMe,
   fetchKeys,
@@ -18,6 +19,8 @@ import {
   fetchProjectAnalytics,
   fetchProviders,
   revokeKey,
+  testMasterKey,
+  updateKey,
 } from "./api.js";
 import { applyStaticI18n, getLang, t } from "./i18n.js";
 
@@ -106,6 +109,13 @@ const state = {
   vaultMode: "mock",
   liveVault: "new", // "new" = key typed into the form, otherwise a saved master key id
   vaults: [],
+  vaultTests: new Map(), // id -> { ok, latency_ms, detail }
+  testingVaultIds: new Set(),
+  pendingDeleteVaultId: null,
+  deleteVaultTimer: null,
+  deletingVaultId: null,
+  vaultActionError: "",
+  editingKeyId: null,
   providers: [],
   publicUrl: "http://127.0.0.1:8000",
   plan: "community",
@@ -479,6 +489,7 @@ function renderDrawer() {
             </div>
             <p class="hint" data-i18n="drawer.vaultHint">Anahtar yerel backend'de şifrelenip saklanır, tarayıcıda tutulmaz. Gerçek anahtar ile yapılan istekler kredi harcar.</p>
           </div>
+          <p id="vaultActionError" class="form-error vault-action-err" hidden></p>
         </div>
 
         <div class="field">
@@ -545,6 +556,22 @@ function renderDrawer() {
             />
             <span class="custom-unit-label" data-i18n="drawer.reqLimitUnit">istek</span>
           </div>
+        </div>
+
+        <div class="field">
+          <div class="label"><span data-i18n="drawer.rpmLabel">RPM Limit (req/min)</span><b id="rpmLimitReadout"></b></div>
+          <input
+            id="keyRpmLimit"
+            class="input mono"
+            type="number"
+            min="1"
+            max="100000"
+            step="1"
+            inputmode="numeric"
+            data-i18n-placeholder="drawer.rpmPlaceholder"
+            placeholder="Optional (e.g. 60)"
+            aria-label="RPM limit"
+          />
         </div>
 
         <div class="field">
@@ -678,6 +705,19 @@ function getResolvedReqLimit() {
   return { valid: true, maxRequests: val, readout: t("drawer.reqLimitReadout", { count: val }) };
 }
 
+function getResolvedRpmLimit() {
+  const input = document.getElementById("keyRpmLimit");
+  const raw = input ? input.value.trim() : "";
+  if (!raw) {
+    return { valid: true, rpmLimit: null, readout: t("drawer.rpmUnlimited") };
+  }
+  const val = Number(raw);
+  if (!Number.isFinite(val) || !Number.isInteger(val) || val < 1 || val > 100_000) {
+    return { valid: false, rpmLimit: null, readout: "1–100,000" };
+  }
+  return { valid: true, rpmLimit: val, readout: t("keys.rpmBadge", { rpm: val }) };
+}
+
 function getResolvedAllowedModels() {
   if (state.modelScope === "all") {
     return { valid: true, models: ALL_MODELS, readout: t("drawer.modelsAllReadout") };
@@ -709,6 +749,7 @@ function syncCustomControls() {
   const ttlReadout = document.getElementById("ttlReadout");
   const quotaReadout = document.getElementById("quotaReadout");
   const reqReadout = document.getElementById("reqLimitReadout");
+  const rpmReadout = document.getElementById("rpmLimitReadout");
   const modelReadout = document.getElementById("modelScopeReadout");
   const btn = document.getElementById("createKeyBtn");
   if (!ttlRow || !quotaRow || !ttlReadout || !quotaReadout || !btn) return;
@@ -721,6 +762,7 @@ function syncCustomControls() {
   const ttlInfo = getResolvedTtl();
   const budgetInfo = getResolvedBudget();
   const reqInfo = getResolvedReqLimit();
+  const rpmInfo = getResolvedRpmLimit();
   const modelsInfo = getResolvedAllowedModels();
 
   ttlReadout.textContent = ttlInfo.readout;
@@ -737,6 +779,11 @@ function syncCustomControls() {
     reqRow.classList.toggle("is-invalid", state.reqLimitCustom && !reqInfo.valid);
   }
 
+  if (rpmReadout) {
+    rpmReadout.textContent = rpmInfo.readout;
+    rpmReadout.classList.toggle("is-invalid", !rpmInfo.valid);
+  }
+
   if (modelReadout) {
     modelReadout.textContent = modelsInfo.readout;
     modelReadout.classList.toggle("is-invalid", !modelsInfo.valid);
@@ -747,6 +794,7 @@ function syncCustomControls() {
     !ttlInfo.valid ||
     !budgetInfo.valid ||
     !reqInfo.valid ||
+    !rpmInfo.valid ||
     !modelsInfo.valid;
   btn.classList.toggle("is-busy", state.submitting);
 }
@@ -813,6 +861,11 @@ function byokButton(k) {
   return `<button class="mini" type="button" data-config-id="${k.id}" title="${escapeHtml(t("keys.byokTitle"))}">${escapeHtml(t("keys.byok"))}</button>`;
 }
 
+function editButton(k) {
+  if (k.is_revoked) return "";
+  return `<button class="mini" type="button" data-edit-id="${k.id}" title="${escapeHtml(t("keys.editTitle"))}">${escapeHtml(t("keys.edit"))}</button>`;
+}
+
 function rowHtml(k) {
   const budget = Math.max(Number(k.budget_limit_usd) || 0, 0.000001);
   const spent = Number(k.spent_usd) || 0;
@@ -825,6 +878,9 @@ function rowHtml(k) {
   const isRestricted = models.length > 0 && !models.includes("*");
   const modelTag = isRestricted
     ? ` <span class="model-tag" title="${escapeHtml(models.join(", "))}">${escapeHtml(t("keys.modelCount", { count: models.length }))}</span>`
+    : "";
+  const rpmTag = k.rpm_limit
+    ? `<span class="rpm-tag mono">${escapeHtml(t("keys.rpmBadge", { rpm: Number(k.rpm_limit) }))}</span>`
     : "";
   const projectBadge = k.project_tag
     ? `<span class="project-badge mono" title="${escapeHtml(t("proj.badgeTitle", { tag: k.project_tag }))}">#${escapeHtml(k.project_tag)}</span>`
@@ -843,7 +899,7 @@ function rowHtml(k) {
       <div class="k-name" title="${escapeHtml(k.name)}"><span class="k-id mono">#${String(k.id).padStart(
         3,
         "0"
-      )}</span><span class="k-name-text">${escapeHtml(k.name)}</span>${projectBadge}</div>
+      )}</span><span class="k-name-text">${escapeHtml(k.name)}</span>${projectBadge}${rpmTag}</div>
       <div class="sub"><button type="button" class="kpreview mono${rawKeyFor(k) ? "" : " is-masked"}" data-key-id="${
         k.id
       }" aria-label="${escapeHtml(t("keys.popRevealAria"))}">${escapeHtml(k.key_preview)}</button><span class="provider-tag">${provider}</span>${modelTag}${ownerTag}</div>
@@ -854,7 +910,7 @@ function rowHtml(k) {
       <div class="sub num">${Math.round(pct)}% · ${escapeHtml(reqLabel)}</div>
     </td>
     <td class="nowrap"${expiryTitle ? ` title="${escapeHtml(expiryTitle)}"` : ""}>${statusCell(k)}</td>
-    <td class="r nowrap"><div class="row-actions">${byokButton(k)}${testButton(k)}${burnButton(k)}</div></td>
+    <td class="r nowrap"><div class="row-actions">${editButton(k)}${byokButton(k)}${testButton(k)}${burnButton(k)}</div></td>
   `;
 }
 
@@ -1160,12 +1216,96 @@ function renderLogs(logs = state.logs) {
 
 /* ---------- Init ---------- */
 
+function renderEditModal() {
+  const host = document.getElementById("modal-root");
+  if (!host) return;
+  host.innerHTML = `
+    <div id="editKeyModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="editModalTitle" hidden>
+      <div class="modal-dialog">
+        <header class="modal-head">
+          <div>
+            <h2 id="editModalTitle" data-i18n="edit.title">Edit / Top-Up</h2>
+            <p class="drawer-sub" data-i18n="edit.sub">Top up budget, extend expiry, or update key limits.</p>
+          </div>
+          <button id="closeEditModalBtn" class="icon-btn" type="button" data-i18n-aria="drawer.close" data-i18n-title="drawer.close" aria-label="Close" title="Close (Esc)">
+            <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </header>
+        <form id="editKeyForm" class="modal-body" autocomplete="off">
+          <div class="modal-stats">
+            <div class="modal-stat"><span data-i18n="edit.spentStat">Spent</span><strong id="editStatSpent" class="mono">$0.0000</strong></div>
+            <div class="modal-stat"><span data-i18n="edit.budgetStat">Current Budget</span><strong id="editStatBudget" class="mono">$0.0000</strong></div>
+            <div class="modal-stat"><span data-i18n="edit.requestsStat">Requests</span><strong id="editStatRequests" class="mono">0</strong></div>
+          </div>
+
+          <div class="field-grid-2">
+            <div class="field">
+              <label class="label" for="editKeyLabel" data-i18n="edit.label">Label / App</label>
+              <input id="editKeyLabel" class="input" type="text" maxlength="120" required />
+            </div>
+            <div class="field">
+              <label class="label" for="editKeyProjectTag" data-i18n="edit.projectTag">Project Tag</label>
+              <input id="editKeyProjectTag" class="input mono" type="text" maxlength="80" placeholder="banana-studio" />
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="label"><span data-i18n="edit.addBudget">Add Budget (Top-Up USD)</span><span class="muted" data-i18n="edit.addBudgetHint">Added on top of current budget.</span></div>
+            <input id="editAddBudget" class="input mono" type="number" step="0.001" min="0.001" inputmode="decimal" placeholder="0.50" />
+            <div class="modal-quick-row">
+              <button type="button" class="modal-quick-btn mono" data-quick-budget="0.1">+$0.10</button>
+              <button type="button" class="modal-quick-btn mono" data-quick-budget="0.5">+$0.50</button>
+              <button type="button" class="modal-quick-btn mono" data-quick-budget="2">+$2.00</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="label" for="editMaxBudget" data-i18n="edit.maxBudget">Or Set Total Budget (USD)</label>
+            <input id="editMaxBudget" class="input mono" type="number" step="0.001" min="0.001" inputmode="decimal" placeholder="1.00" />
+          </div>
+
+          <div class="field">
+            <div class="label"><span data-i18n="edit.extendHours">Extend Expiry (Hours)</span><span class="muted" data-i18n="edit.extendHint">If expired, extends from now.</span></div>
+            <input id="editExtendHours" class="input mono" type="number" step="0.5" min="0.5" max="720" inputmode="decimal" placeholder="1" />
+            <div class="modal-quick-row">
+              <button type="button" class="modal-quick-btn mono" data-quick-hours="1">+1h</button>
+              <button type="button" class="modal-quick-btn mono" data-quick-hours="6">+6h</button>
+              <button type="button" class="modal-quick-btn mono" data-quick-hours="24">+24h</button>
+            </div>
+          </div>
+
+          <div class="field-grid-2">
+            <div class="field">
+              <div class="label"><span data-i18n="edit.maxRequests">Max Request Limit</span><span class="muted" data-i18n="edit.clearHint">Empty = unlimited</span></div>
+              <input id="editMaxRequests" class="input mono" type="number" step="1" min="1" max="1000000" inputmode="numeric" placeholder="∞" />
+            </div>
+            <div class="field">
+              <div class="label"><span data-i18n="edit.rpmLimit">RPM Limit (req/min)</span><span class="muted" data-i18n="edit.clearHint">Empty = unlimited</span></div>
+              <input id="editRpmLimit" class="input mono" type="number" step="1" min="1" max="100000" inputmode="numeric" placeholder="∞" />
+            </div>
+          </div>
+
+          <p id="editFormError" class="form-error" hidden></p>
+
+          <div class="modal-foot">
+            <button id="cancelEditModalBtn" type="button" class="btn-secondary" data-i18n="edit.cancel">Cancel</button>
+            <button id="saveEditKeyBtn" type="submit" class="btn-primary" data-i18n="edit.save">Save Changes</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  `;
+}
+
 export async function initDashboard() {
   const root = document.getElementById("dashboard-root");
   if (!root) return;
   state.rawKeys = loadRawKeys();
   renderShell(root);
   renderDrawer();
+  renderEditModal();
   syncCustomControls();
 
   let latestCreatedKey = "";
@@ -1322,7 +1462,7 @@ export async function initDashboard() {
     }
   });
 
-  ["ttlCustomVal", "quotaCustomVal", "reqLimitCustomVal", "customModelsInput"].forEach((id) => {
+  ["ttlCustomVal", "quotaCustomVal", "reqLimitCustomVal", "keyRpmLimit", "customModelsInput"].forEach((id) => {
     const el = document.getElementById(id);
     if (!el) return;
     el.addEventListener("input", syncCustomControls);
@@ -1470,6 +1610,41 @@ Model    : ${sampleModel}
     }
   }
 
+  function vaultActionControls(v) {
+    const testRes = state.vaultTests.get(v.id);
+    const isTesting = state.testingVaultIds.has(v.id);
+    const isDeleting = state.deletingVaultId === v.id;
+    const isConfirm = state.pendingDeleteVaultId === v.id;
+    const badge = testRes
+      ? `<span class="vault-test-badge mono ${testRes.ok ? "is-ok" : "is-fail"}" title="${escapeHtml(testRes.detail || "")}">${escapeHtml(
+          t(testRes.ok ? "vault.testOk" : "vault.testFail", { ms: testRes.latency_ms ?? 0 })
+        )}</span>`
+      : "";
+    const testLabel = isTesting ? t("vault.testing") : t("vault.test");
+    const delLabel = isDeleting
+      ? t("vault.deleting")
+      : isConfirm
+        ? t("vault.deleteConfirm")
+        : t("vault.delete");
+    return `<div class="vault-row-actions">
+      ${badge}
+      <button type="button" class="vault-btn" data-test-vault-id="${v.id}" ${isTesting ? "disabled" : ""}>${escapeHtml(testLabel)}</button>
+      <button type="button" class="vault-btn vault-btn-del ${isConfirm ? "confirm" : ""}" data-delete-vault-id="${v.id}" ${isDeleting ? "disabled" : ""}>${escapeHtml(delLabel)}</button>
+    </div>`;
+  }
+
+  function syncVaultError() {
+    const el = document.getElementById("vaultActionError");
+    if (!el) return;
+    if (state.vaultActionError) {
+      el.textContent = state.vaultActionError;
+      el.hidden = false;
+    } else {
+      el.textContent = "";
+      el.hidden = true;
+    }
+  }
+
   function renderVaults() {
     const mockVaults = state.vaults.filter(isMockVault);
     const liveVaults = state.vaults.filter((v) => !isMockVault(v));
@@ -1480,14 +1655,17 @@ Model    : ${sampleModel}
       ? mockVaults
           .map(
             (v, idx) => `
-          <label class="opt" title="${escapeHtml(v.base_url || "")}">
-            <input type="radio" name="vault" value="${v.id}" ${
-              String(v.id) === checkedMock || (!checkedMock && idx === 0) ? "checked" : ""
-            } />
-            <span class="box" aria-hidden="true"></span>
-            <span class="txt">${escapeHtml(v.name)}</span>
-            <span class="end">${escapeHtml(v.provider)}</span>
-          </label>`
+          <div class="vault-opt-row">
+            <label class="opt" title="${escapeHtml(v.base_url || "")}">
+              <input type="radio" name="vault" value="${v.id}" ${
+                String(v.id) === checkedMock || (!checkedMock && idx === 0) ? "checked" : ""
+              } />
+              <span class="box" aria-hidden="true"></span>
+              <span class="txt">${escapeHtml(v.name)}</span>
+              <span class="end">${escapeHtml(v.provider)}</span>
+            </label>
+            ${vaultActionControls(v)}
+          </div>`
           )
           .join("")
       : `<div class="opt"><span class="txt muted">${escapeHtml(t("drawer.vaultNoMock"))}</span></div>`;
@@ -1498,12 +1676,15 @@ Model    : ${sampleModel}
     const savedRows = liveVaults
       .map(
         (v) => `
-        <label class="opt" title="${escapeHtml(v.base_url || "")}">
-          <input type="radio" name="liveVault" value="${v.id}" ${String(v.id) === String(state.liveVault) ? "checked" : ""} />
-          <span class="box" aria-hidden="true"></span>
-          <span class="txt">${escapeHtml(v.name)} <span class="muted mono">${escapeHtml(v.key_preview)}</span></span>
-          <span class="end">${escapeHtml(v.provider)}</span>
-        </label>`
+        <div class="vault-opt-row">
+          <label class="opt" title="${escapeHtml(v.base_url || "")}">
+            <input type="radio" name="liveVault" value="${v.id}" ${String(v.id) === String(state.liveVault) ? "checked" : ""} />
+            <span class="box" aria-hidden="true"></span>
+            <span class="txt">${escapeHtml(v.name)} <span class="muted mono">${escapeHtml(v.key_preview)}</span></span>
+            <span class="end">${escapeHtml(v.provider)}</span>
+          </label>
+          ${vaultActionControls(v)}
+        </div>`
       )
       .join("");
     document.getElementById("liveSaved").innerHTML = `
@@ -1513,8 +1694,71 @@ Model    : ${sampleModel}
         <span class="txt">${escapeHtml(t("drawer.vaultNewKey"))}</span>
         <span class="end">${liveVaults.length ? escapeHtml(t("drawer.vaultSavedCount", { count: liveVaults.length })) : ""}</span>
       </label>${savedRows}`;
+    syncVaultError();
     syncVaultUi();
   }
+
+  async function handleVaultActionClick(e) {
+    const testBtn = e.target.closest("button[data-test-vault-id]");
+    if (testBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const id = Number(testBtn.dataset.testVaultId);
+      if (state.testingVaultIds.has(id)) return;
+      state.vaultActionError = "";
+      state.testingVaultIds.add(id);
+      renderVaults();
+      try {
+        const res = await testMasterKey(id);
+        state.vaultTests.set(id, res);
+      } catch (err) {
+        state.vaultTests.set(id, {
+          ok: false,
+          latency_ms: 0,
+          detail: err?.message || "Connection test failed.",
+        });
+      } finally {
+        state.testingVaultIds.delete(id);
+        renderVaults();
+      }
+      return;
+    }
+
+    const delBtn = e.target.closest("button[data-delete-vault-id]");
+    if (delBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const id = Number(delBtn.dataset.deleteVaultId);
+      if (state.deletingVaultId === id) return;
+      state.vaultActionError = "";
+      clearTimeout(state.deleteVaultTimer);
+      if (state.pendingDeleteVaultId !== id) {
+        state.pendingDeleteVaultId = id;
+        state.deleteVaultTimer = setTimeout(() => {
+          state.pendingDeleteVaultId = null;
+          renderVaults();
+        }, BURN_CONFIRM_MS);
+        renderVaults();
+        return;
+      }
+      state.pendingDeleteVaultId = null;
+      state.deletingVaultId = id;
+      renderVaults();
+      try {
+        await deleteMasterKey(id);
+        state.vaultTests.delete(id);
+        await loadVaults();
+      } catch (err) {
+        state.vaultActionError = err?.message || t("vault.deleteErr");
+      } finally {
+        state.deletingVaultId = null;
+        renderVaults();
+      }
+    }
+  }
+
+  document.getElementById("vaultList")?.addEventListener("click", handleVaultActionClick);
+  document.getElementById("liveSaved")?.addEventListener("click", handleVaultActionClick);
 
   async function loadVaults() {
     try {
@@ -1672,11 +1916,13 @@ Model    : ${sampleModel}
     const ttlInfo = getResolvedTtl();
     const budgetInfo = getResolvedBudget();
     const reqInfo = getResolvedReqLimit();
+    const rpmInfo = getResolvedRpmLimit();
     const modelsInfo = getResolvedAllowedModels();
-    if (!ttlInfo.valid || !budgetInfo.valid || !reqInfo.valid || !modelsInfo.valid) {
+    if (!ttlInfo.valid || !budgetInfo.valid || !reqInfo.valid || !rpmInfo.valid || !modelsInfo.valid) {
       if (!ttlInfo.valid) errEl.textContent = t("drawer.errTtl");
       else if (!budgetInfo.valid) errEl.textContent = t("drawer.errBudget");
       else if (!reqInfo.valid) errEl.textContent = t("drawer.errReqLimit");
+      else if (!rpmInfo.valid) errEl.textContent = t("drawer.errRpm");
       else errEl.textContent = t("drawer.errModels");
       errEl.hidden = false;
       syncCustomControls();
@@ -1696,6 +1942,7 @@ Model    : ${sampleModel}
         budget_limit_usd: budgetInfo.budget,
         ttl_minutes: ttlInfo.minutes,
         max_requests: reqInfo.maxRequests,
+        rpm_limit: rpmInfo.rpmLimit,
         allowed_models: modelsInfo.models,
         master_key_id: masterKeyId,
       });
@@ -1802,6 +2049,169 @@ Model    : ${sampleModel}
     document.getElementById("newKeyBanner").hidden = true;
   });
 
+  const editModal = document.getElementById("editKeyModal");
+  const editForm = document.getElementById("editKeyForm");
+  const editErrEl = document.getElementById("editFormError");
+  const saveEditBtn = document.getElementById("saveEditKeyBtn");
+
+  function isEditModalOpen() {
+    return editModal ? !editModal.hidden : false;
+  }
+
+  function closeEditModal() {
+    state.editingKeyId = null;
+    if (editModal) editModal.hidden = true;
+    if (editErrEl) editErrEl.hidden = true;
+  }
+
+  function openEditModal(k) {
+    if (!editModal || !k || k.is_revoked) return;
+    state.editingKeyId = k.id;
+    document.getElementById("editStatSpent").textContent = `$${Number(k.spent_usd || 0).toFixed(4)}`;
+    document.getElementById("editStatBudget").textContent = `$${Number(k.budget_limit_usd || 0).toFixed(4)}`;
+    document.getElementById("editStatRequests").textContent = k.max_requests
+      ? `${Number(k.request_count || 0)} / ${Number(k.max_requests)}`
+      : String(Number(k.request_count || 0));
+    document.getElementById("editKeyLabel").value = k.name || "";
+    document.getElementById("editKeyProjectTag").value = k.project_tag || "";
+    document.getElementById("editAddBudget").value = "";
+    document.getElementById("editMaxBudget").value = "";
+    document.getElementById("editExtendHours").value = "";
+    document.getElementById("editMaxRequests").value = k.max_requests ? String(k.max_requests) : "";
+    document.getElementById("editRpmLimit").value = k.rpm_limit ? String(k.rpm_limit) : "";
+    if (editErrEl) editErrEl.hidden = true;
+    editModal.hidden = false;
+    setTimeout(() => document.getElementById("editAddBudget")?.focus(), 40);
+  }
+
+  document.getElementById("closeEditModalBtn")?.addEventListener("click", closeEditModal);
+  document.getElementById("cancelEditModalBtn")?.addEventListener("click", closeEditModal);
+  editModal?.addEventListener("click", (e) => {
+    if (e.target === editModal) closeEditModal();
+    const qb = e.target.closest("button[data-quick-budget]");
+    if (qb) {
+      document.getElementById("editAddBudget").value = qb.dataset.quickBudget;
+      document.getElementById("editMaxBudget").value = "";
+      return;
+    }
+    const qh = e.target.closest("button[data-quick-hours]");
+    if (qh) {
+      document.getElementById("editExtendHours").value = qh.dataset.quickHours;
+    }
+  });
+
+  document.getElementById("editAddBudget")?.addEventListener("input", () => {
+    if (document.getElementById("editAddBudget").value.trim()) {
+      document.getElementById("editMaxBudget").value = "";
+    }
+  });
+  document.getElementById("editMaxBudget")?.addEventListener("input", () => {
+    if (document.getElementById("editMaxBudget").value.trim()) {
+      document.getElementById("editAddBudget").value = "";
+    }
+  });
+
+  editForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.editingKeyId) return;
+    const targetKey = state.keys.find((k) => k.id === state.editingKeyId);
+    if (editErrEl) editErrEl.hidden = true;
+
+    const label = document.getElementById("editKeyLabel").value.trim();
+    const projectTagRaw = document.getElementById("editKeyProjectTag").value.trim();
+    const addBudgetRaw = document.getElementById("editAddBudget").value.trim();
+    const maxBudgetRaw = document.getElementById("editMaxBudget").value.trim();
+    const extendHoursRaw = document.getElementById("editExtendHours").value.trim();
+    const maxReqRaw = document.getElementById("editMaxRequests").value.trim();
+    const rpmRaw = document.getElementById("editRpmLimit").value.trim();
+
+    if (addBudgetRaw && maxBudgetRaw) {
+      editErrEl.textContent = t("edit.errBothBudget");
+      editErrEl.hidden = false;
+      return;
+    }
+
+    const payload = {
+      label: label || (targetKey ? targetKey.name : "Burner Key"),
+      project_tag: projectTagRaw || null,
+      max_requests: null,
+      rpm_limit: null,
+    };
+
+    if (addBudgetRaw) {
+      const val = Number(addBudgetRaw);
+      if (!Number.isFinite(val) || val <= 0) {
+        editErrEl.textContent = t("edit.errNumeric");
+        editErrEl.hidden = false;
+        return;
+      }
+      payload.add_budget = val;
+    } else if (maxBudgetRaw) {
+      const val = Number(maxBudgetRaw);
+      if (!Number.isFinite(val) || val <= 0) {
+        editErrEl.textContent = t("edit.errNumeric");
+        editErrEl.hidden = false;
+        return;
+      }
+      if (targetKey && val + 1e-12 < Number(targetKey.spent_usd || 0)) {
+        editErrEl.textContent = t("edit.errBudgetLow", {
+          spent: `$${Number(targetKey.spent_usd || 0).toFixed(4)}`,
+        });
+        editErrEl.hidden = false;
+        return;
+      }
+      payload.max_budget = val;
+    }
+
+    if (extendHoursRaw) {
+      const hrs = Number(extendHoursRaw);
+      if (!Number.isFinite(hrs) || hrs <= 0 || hrs > 720) {
+        editErrEl.textContent = t("edit.errNumeric");
+        editErrEl.hidden = false;
+        return;
+      }
+      payload.extend_hours = hrs;
+    }
+
+    if (maxReqRaw) {
+      const mr = Number(maxReqRaw);
+      if (!Number.isFinite(mr) || !Number.isInteger(mr) || mr < 1 || mr > 1_000_000) {
+        editErrEl.textContent = t("drawer.errReqLimit");
+        editErrEl.hidden = false;
+        return;
+      }
+      payload.max_requests = mr;
+    }
+
+    if (rpmRaw) {
+      const rpm = Number(rpmRaw);
+      if (!Number.isFinite(rpm) || !Number.isInteger(rpm) || rpm < 1 || rpm > 100_000) {
+        editErrEl.textContent = t("drawer.errRpm");
+        editErrEl.hidden = false;
+        return;
+      }
+      payload.rpm_limit = rpm;
+    }
+
+    if (saveEditBtn) {
+      saveEditBtn.disabled = true;
+      saveEditBtn.textContent = t("edit.saving");
+    }
+    try {
+      await updateKey(state.editingKeyId, payload);
+      closeEditModal();
+      await refresh();
+    } catch (err) {
+      editErrEl.textContent = err?.message || t("edit.errSave");
+      editErrEl.hidden = false;
+    } finally {
+      if (saveEditBtn) {
+        saveEditBtn.disabled = false;
+        saveEditBtn.textContent = t("edit.save");
+      }
+    }
+  });
+
   document.getElementById("keysTableBody").addEventListener("click", async (e) => {
     const tplBtn = e.target.closest("button[data-template]");
     if (tplBtn && !tplBtn.disabled) {
@@ -1846,6 +2256,13 @@ Model    : ${sampleModel}
       const allBtn = document.querySelector('#keyFilter button[data-val="all"]');
       allBtn.click();
       allBtn.focus();
+      return;
+    }
+
+    const editBtn = e.target.closest("button[data-edit-id]");
+    if (editBtn) {
+      const row = state.keys.find((k) => k.id === Number(editBtn.dataset.editId));
+      if (row) openEditModal(row);
       return;
     }
 
@@ -1914,6 +2331,10 @@ Model    : ${sampleModel}
 
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    if (isEditModalOpen()) {
+      closeEditModal();
+      return;
+    }
     if (state.pendingRevokeAll) {
       clearTimeout(state.revokeAllTimer);
       state.pendingRevokeAll = false;
@@ -2014,10 +2435,13 @@ Model    : ${sampleModel}
     const wasAuthed = state.authenticated;
     state.authenticated = false;
     stopPolling();
+    closeEditModal();
     closeDrawer();
     state.keys = [];
     state.logs = [];
     state.vaults = [];
+    state.vaultTests.clear();
+    state.vaultActionError = "";
     state.projectAnalytics = [];
     state.logsSig = "";
     renderKpis();
@@ -2127,6 +2551,7 @@ Model    : ${sampleModel}
   window.addEventListener("burner:lang-change", () => {
     applyStaticI18n(root);
     applyStaticI18n(document.getElementById("drawer-root"));
+    applyStaticI18n(document.getElementById("modal-root"));
     rowSigs.clear();
     state.logsSig = "";
     syncLogPauseUi();
@@ -2143,6 +2568,7 @@ Model    : ${sampleModel}
 
   applyStaticI18n(root);
   applyStaticI18n(document.getElementById("drawer-root"));
+  applyStaticI18n(document.getElementById("modal-root"));
   syncPublicUrlUI();
   try {
     const me = await fetchAdminMe();

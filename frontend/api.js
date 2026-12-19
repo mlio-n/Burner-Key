@@ -86,6 +86,18 @@ export function createMasterKey(payload) {
   });
 }
 
+export function testMasterKey(id) {
+  return requestJson(`/admin/master-keys/${id}/test`, {
+    method: "POST",
+  });
+}
+
+export function deleteMasterKey(id) {
+  return requestJson(`/admin/master-keys/${id}`, {
+    method: "DELETE",
+  });
+}
+
 export function fetchKeys() {
   return requestJson("/admin/keys");
 }
@@ -93,6 +105,13 @@ export function fetchKeys() {
 export function createKey(payload) {
   return requestJson("/admin/keys", {
     method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateKey(id, payload) {
+  return requestJson(`/admin/keys/${id}`, {
+    method: "PATCH",
     body: JSON.stringify(payload),
   });
 }

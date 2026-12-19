@@ -21,7 +21,7 @@ from alerts import schedule_budget_alerts
 from auth import error_payload
 from config import get_settings
 from keys import (
-    check_key,
+    check_key_detailed,
     get_db,
     get_upstream_target,
     lookup_allowed_models,
@@ -37,10 +37,16 @@ _REVOKE_CHECK_INTERVAL_SEC = 1.0
 _CLIENT_DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
 
 
-def _error_response(status_code: int, code: str, message: str) -> JSONResponse:
+def _error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
         content=error_payload(code, message),
+        headers=headers,
     )
 
 
@@ -512,8 +518,8 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
         return _error_response(400, "invalid_request_error", "Field 'model' is required.")
 
     burner_key = _extract_burner_key(request)
-    key_id, err_status, err_msg = await asyncio.to_thread(
-        check_key, burner_key, requested_model
+    key_id, err_status, err_msg, retry_after = await asyncio.to_thread(
+        check_key_detailed, burner_key, requested_model
     )
     if err_status is not None or key_id is None:
         if err_status == 402:
@@ -528,7 +534,14 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
                 403: "permission_error",
                 429: "rate_limit_exceeded",
             }.get(err_status or 401, "burner_key_error")
-        return _error_response(err_status or 401, err_code, err_msg or "Access denied.")
+        err_headers = (
+            {"Retry-After": str(retry_after)}
+            if err_status == 429 and retry_after is not None
+            else None
+        )
+        return _error_response(
+            err_status or 401, err_code, err_msg or "Access denied.", headers=err_headers
+        )
 
     target = await asyncio.to_thread(get_upstream_target, key_id)
     provider = target["provider"]
@@ -699,8 +712,8 @@ async def proxy_openai_images_generations(request: Request) -> Response:
 
     requested_model = str(body.get("model") or "dall-e-2").strip() or "dall-e-2"
     burner_key = _extract_burner_key(request)
-    key_id, err_status, err_msg = await asyncio.to_thread(
-        check_key, burner_key, requested_model
+    key_id, err_status, err_msg, retry_after = await asyncio.to_thread(
+        check_key_detailed, burner_key, requested_model
     )
     if err_status is not None or key_id is None:
         if err_status == 402:
@@ -715,7 +728,14 @@ async def proxy_openai_images_generations(request: Request) -> Response:
                 403: "permission_error",
                 429: "rate_limit_exceeded",
             }.get(err_status or 401, "burner_key_error")
-        return _error_response(err_status or 401, err_code, err_msg or "Access denied.")
+        err_headers = (
+            {"Retry-After": str(retry_after)}
+            if err_status == 429 and retry_after is not None
+            else None
+        )
+        return _error_response(
+            err_status or 401, err_code, err_msg or "Access denied.", headers=err_headers
+        )
 
     target = await asyncio.to_thread(get_upstream_target, key_id)
     provider = target["provider"]
