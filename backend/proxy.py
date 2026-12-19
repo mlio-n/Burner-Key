@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import math
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -32,9 +34,32 @@ from keys import (
 from pricing import calculate_image_cost
 
 router = APIRouter(tags=["proxy"])
+logger = logging.getLogger("burner.proxy")
 
 _REVOKE_CHECK_INTERVAL_SEC = 1.0
 _CLIENT_DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
+
+
+def _log_upstream_error(
+    provider: str,
+    upstream_url: str,
+    status_code: int,
+    body_text: str,
+    secret: str,
+) -> None:
+    """Log upstream error diagnostics server-side with secrets and query strings redacted."""
+    safe_url = upstream_url.split("?", 1)[0]
+    cleaned = body_text or ""
+    if secret:
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+    snippet = re.sub(r"\s+", " ", cleaned).strip()[:300]
+    logger.warning(
+        "Upstream error provider=%s status=%s url=%s body=%s",
+        provider,
+        status_code,
+        safe_url,
+        snippet,
+    )
 
 
 def _error_response(
@@ -101,6 +126,122 @@ def _build_anthropic_url(base_url: str) -> str:
     if clean.endswith("/v1"):
         return f"{clean}/messages"
     return f"{clean}/v1/messages"
+
+
+def _build_gemini_base(base_url: str) -> str:
+    root = base_url.strip().rstrip("/")
+    for suffix in ("/chat/completions", "/v1beta/openai", "/openai", "/v1beta", "/v1"):
+        if root.endswith(suffix):
+            root = root[: -len(suffix)].rstrip("/")
+    return root
+
+
+def _build_gemini_url(base_url: str, model: str, *, stream: bool = False) -> str:
+    root = _build_gemini_base(base_url)
+    model_id = model.strip().removeprefix("models/")
+    action = "streamGenerateContent?alt=sse" if stream else "generateContent"
+    return f"{root}/v1beta/models/{model_id}:{action}"
+
+
+def _openai_to_gemini_body(body: dict[str, Any]) -> dict[str, Any]:
+    system_parts: list[str] = []
+    contents: list[dict[str, Any]] = []
+    for msg in body.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user")
+        text = _flatten_content(msg.get("content"))
+        if role == "system":
+            if text:
+                system_parts.append(text)
+        else:
+            gemini_role = "model" if role == "assistant" else "user"
+            contents.append({"role": gemini_role, "parts": [{"text": text}]})
+
+    out: dict[str, Any] = {
+        "contents": contents or [{"role": "user", "parts": [{"text": ""}]}],
+    }
+    if system_parts:
+        out["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+
+    gen_config: dict[str, Any] = {}
+    max_tok = body.get("max_tokens")
+    if max_tok is None:
+        max_tok = body.get("max_completion_tokens")
+    if max_tok is not None:
+        gen_config["maxOutputTokens"] = int(max_tok)
+    if "temperature" in body and body["temperature"] is not None:
+        gen_config["temperature"] = body["temperature"]
+    if "top_p" in body and body["top_p"] is not None:
+        gen_config["topP"] = body["top_p"]
+    stop = body.get("stop")
+    if isinstance(stop, str) and stop:
+        gen_config["stopSequences"] = [stop]
+    elif isinstance(stop, list) and stop:
+        gen_config["stopSequences"] = [str(s) for s in stop if s is not None]
+    if gen_config:
+        out["generationConfig"] = gen_config
+    return out
+
+
+def _map_gemini_finish_reason(raw_reason: Any) -> str | None:
+    if not raw_reason:
+        return None
+    reason = str(raw_reason).upper()
+    if reason == "MAX_TOKENS":
+        return "length"
+    if reason == "STOP":
+        return "stop"
+    return None
+
+
+def _extract_gemini_text_and_usage(data: dict[str, Any]) -> tuple[str, str | None, int, int]:
+    candidates = data.get("candidates") or []
+    text_parts: list[str] = []
+    finish_reason: str | None = None
+    if candidates and isinstance(candidates[0], dict):
+        cand = candidates[0]
+        finish_reason = _map_gemini_finish_reason(cand.get("finishReason"))
+        content = cand.get("content") or {}
+        for part in content.get("parts") or []:
+            if (
+                isinstance(part, dict)
+                and part.get("thought") is not True
+                and isinstance(part.get("text"), str)
+            ):
+                text_parts.append(part["text"])
+
+    usage = data.get("usageMetadata") or {}
+    prompt_tokens = max(0, int(usage.get("promptTokenCount") or 0))
+    if usage.get("candidatesTokenCount") is not None:
+        completion_tokens = max(0, int(usage.get("candidatesTokenCount") or 0))
+    else:
+        total = max(0, int(usage.get("totalTokenCount") or 0))
+        completion_tokens = max(0, total - prompt_tokens)
+    return "".join(text_parts), finish_reason, prompt_tokens, completion_tokens
+
+
+def _gemini_resp_to_openai(data: dict[str, Any], model: str) -> tuple[dict[str, Any], int, int]:
+    text, finish_reason, prompt_tokens, completion_tokens = _extract_gemini_text_and_usage(data)
+    resp = {
+        "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": finish_reason or "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+    }
+    return resp, prompt_tokens, completion_tokens
 
 
 def _flatten_content(content: Any) -> str:
@@ -367,8 +508,10 @@ async def _handle_openai_stream(
     client: httpx.AsyncClient,
     owns_client: bool,
     key_id: int,
+    provider: str,
     upstream_url: str,
     headers: dict[str, str],
+    upstream_key: str,
     forward_body: dict[str, Any],
     model: str,
 ) -> Response:
@@ -392,6 +535,11 @@ async def _handle_openai_stream(
         return _error_response(502, "upstream_unreachable", "Upstream provider is unreachable.")
 
     if not (200 <= upstream_res.status_code < 300):
+        err_text = ""
+        with contextlib.suppress(httpx.HTTPError):
+            raw_bytes = await upstream_res.aread()
+            err_text = raw_bytes.decode("utf-8", errors="replace")
+        _log_upstream_error(provider, upstream_url, upstream_res.status_code, err_text, upstream_key)
         await upstream_res.aclose()
         await _close_owned_client(client, owns_client)
         status_out, code_out, msg_out = _map_upstream_status(upstream_res.status_code)
@@ -503,6 +651,163 @@ async def _handle_openai_stream(
     )
 
 
+async def _handle_gemini_stream(
+    request: Request,
+    client: httpx.AsyncClient,
+    owns_client: bool,
+    key_id: int,
+    provider: str,
+    upstream_url: str,
+    headers: dict[str, str],
+    upstream_key: str,
+    gemini_body: dict[str, Any],
+    original_body: dict[str, Any],
+    model: str,
+) -> Response:
+    try:
+        req = client.build_request("POST", upstream_url, headers=headers, json=gemini_body)
+        upstream_res = await client.send(req, stream=True)
+    except httpx.HTTPError as exc:
+        await _close_owned_client(client, owns_client)
+        log_msg = (
+            "Upstream request timed out."
+            if isinstance(exc, httpx.TimeoutException)
+            else "Upstream provider is unreachable."
+        )
+        await _release_with_error_async(key_id, model, 502, log_msg)
+        return _error_response(502, "upstream_unreachable", "Upstream provider is unreachable.")
+
+    if not (200 <= upstream_res.status_code < 300):
+        err_text = ""
+        with contextlib.suppress(httpx.HTTPError):
+            raw_bytes = await upstream_res.aread()
+            err_text = raw_bytes.decode("utf-8", errors="replace")
+        _log_upstream_error(provider, upstream_url, upstream_res.status_code, err_text, upstream_key)
+        await upstream_res.aclose()
+        await _close_owned_client(client, owns_client)
+        status_out, code_out, msg_out = _map_upstream_status(upstream_res.status_code)
+        await _release_with_error_async(
+            key_id,
+            model,
+            status_out,
+            f"Upstream HTTP {upstream_res.status_code}: {msg_out}",
+        )
+        return _error_response(status_out, code_out, msg_out)
+
+    expires_at = await asyncio.to_thread(_fetch_key_expiry_sync, key_id)
+    stream_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+    created_ts = int(time.time())
+
+    async def _gemini_sse() -> AsyncIterator[str]:
+        settled = False
+        prompt_tokens: int | None = None
+        completion_tokens: int | None = None
+        output_chars = 0
+        saw_content = False
+        stream_error: str | None = None
+        last_revoke_check = time.monotonic()
+
+        try:
+            async for line in upstream_res.aiter_lines():
+                if expires_at is not None and datetime.now(timezone.utc) >= expires_at:  # noqa: UP017
+                    break
+
+                now_mono = time.monotonic()
+                if now_mono - last_revoke_check >= _REVOKE_CHECK_INTERVAL_SEC:
+                    last_revoke_check = now_mono
+                    if await asyncio.to_thread(_is_key_revoked_sync, key_id):
+                        break
+
+                if await request.is_disconnected():
+                    break
+
+                if not line.startswith("data:"):
+                    continue
+                raw_data = line[5:].strip()
+                if not raw_data or raw_data == "[DONE]":
+                    continue
+                try:
+                    payload = json.loads(raw_data)
+                except ValueError:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+
+                text, finish_reason, p_tok, c_tok = _extract_gemini_text_and_usage(payload)
+                if payload.get("usageMetadata"):
+                    prompt_tokens = p_tok
+                    completion_tokens = c_tok
+
+                if text or finish_reason:
+                    if text:
+                        output_chars += len(text)
+                        saw_content = True
+                    delta: dict[str, Any] = {"content": text} if text else {}
+                    chunk = {
+                        "id": stream_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": delta,
+                                "finish_reason": finish_reason,
+                            }
+                        ],
+                    }
+                    yield f"data: {json.dumps(chunk)}\n\n"
+
+            yield "data: [DONE]\n\n"
+        except httpx.HTTPError as exc:
+            stream_error = (
+                "Upstream stream timed out."
+                if isinstance(exc, httpx.TimeoutException)
+                else "Upstream stream interrupted."
+            )
+        except asyncio.CancelledError:
+            pass
+        finally:
+            with anyio.CancelScope(shield=True):
+                with contextlib.suppress(httpx.HTTPError):
+                    await upstream_res.aclose()
+                with contextlib.suppress(httpx.HTTPError):
+                    await _close_owned_client(client, owns_client)
+
+                if not settled:
+                    settled = True
+                    if prompt_tokens is not None or completion_tokens is not None:
+                        await _add_spend_async(
+                            key_id,
+                            model,
+                            prompt_tokens or 0,
+                            completion_tokens or 0,
+                            app=request.app,
+                        )
+                    elif saw_content or output_chars > 0:
+                        await _add_spend_async(
+                            key_id,
+                            model,
+                            _estimate_prompt_tokens(original_body),
+                            max(1, math.ceil(output_chars / 4)),
+                            app=request.app,
+                        )
+                    elif stream_error is not None:
+                        await _release_with_error_async(key_id, model, 502, stream_error)
+                    else:
+                        await _release_async(key_id)
+
+    return StreamingResponse(
+        _gemini_sse(),
+        status_code=200,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 async def _handle_proxy_request(request: Request, caller_protocol: str) -> Response:
     try:
         body: dict[str, Any] = await request.json()
@@ -553,15 +858,27 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
         await _release_async(key_id)
         return _error_response(500, "configuration_error", "Upstream master key is not configured.")
 
-    if want_stream and (caller_protocol != "openai" or upstream_protocol != "openai"):
+    if want_stream and (
+        caller_protocol != "openai" or upstream_protocol not in ("openai", "gemini")
+    ):
         await _release_async(key_id)
         return _error_response(
             400,
             "unsupported_stream",
-            "Streaming is supported only on /v1/chat/completions with OpenAI-compatible upstreams.",
+            "Streaming is supported only on /v1/chat/completions with OpenAI/Gemini upstreams.",
         )
 
-    if upstream_protocol == "anthropic":
+    if upstream_protocol == "gemini":
+        upstream_url = _build_gemini_url(base_url, requested_model, stream=want_stream)
+        headers = {
+            "x-goog-api-key": upstream_key,
+            "content-type": "application/json",
+        }
+        openai_body = (
+            dict(body) if caller_protocol == "openai" else _anthropic_to_openai_body(body)
+        )
+        forward_body = _openai_to_gemini_body(openai_body)
+    elif upstream_protocol == "anthropic":
         upstream_url = _build_anthropic_url(base_url)
         headers = {
             "x-api-key": upstream_key,
@@ -571,6 +888,7 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
         forward_body = (
             dict(body) if caller_protocol == "anthropic" else _openai_to_anthropic_body(body)
         )
+        forward_body["model"] = requested_model
     else:
         upstream_url = _build_openai_url(base_url, provider)
         headers = {
@@ -580,9 +898,24 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
         forward_body = (
             dict(body) if caller_protocol == "openai" else _anthropic_to_openai_body(body)
         )
+        forward_body["model"] = requested_model
 
-    forward_body["model"] = requested_model
     client, owns_client = _get_http_client(request)
+
+    if want_stream and upstream_protocol == "gemini":
+        return await _handle_gemini_stream(
+            request=request,
+            client=client,
+            owns_client=owns_client,
+            key_id=key_id,
+            provider=provider,
+            upstream_url=upstream_url,
+            headers=headers,
+            upstream_key=upstream_key,
+            gemini_body=forward_body,
+            original_body=openai_body,
+            model=requested_model,
+        )
 
     if want_stream:
         return await _handle_openai_stream(
@@ -590,14 +923,17 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
             client=client,
             owns_client=owns_client,
             key_id=key_id,
+            provider=provider,
             upstream_url=upstream_url,
             headers=headers,
+            upstream_key=upstream_key,
             forward_body=forward_body,
             model=requested_model,
         )
 
-    forward_body["stream"] = False
-    forward_body.pop("stream_options", None)
+    if upstream_protocol != "gemini":
+        forward_body["stream"] = False
+        forward_body.pop("stream_options", None)
 
     try:
         upstream_res = await client.post(upstream_url, headers=headers, json=forward_body)
@@ -614,6 +950,9 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
     await _close_owned_client(client, owns_client)
 
     if not (200 <= upstream_res.status_code < 300):
+        _log_upstream_error(
+            provider, upstream_url, upstream_res.status_code, upstream_res.text, upstream_key
+        )
         status_out, code_out, msg_out = _map_upstream_status(upstream_res.status_code)
         await _release_with_error_async(
             key_id,
@@ -639,7 +978,17 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
             502, "upstream_invalid_response", "Upstream returned unexpected payload."
         )
 
-    if upstream_protocol == "anthropic":
+    if upstream_protocol == "gemini":
+        openai_resp, input_tokens, output_tokens = _gemini_resp_to_openai(
+            raw_response, requested_model
+        )
+        explicit_cost = None
+        final_body = (
+            openai_resp
+            if caller_protocol == "openai"
+            else _openai_resp_to_anthropic(openai_resp, requested_model)
+        )
+    elif upstream_protocol == "anthropic":
         usage = raw_response.get("usage") or {}
         input_tokens, output_tokens = _extract_anthropic_tokens(usage)
         explicit_cost = _extract_usage_cost(usage)
@@ -747,8 +1096,8 @@ async def proxy_openai_images_generations(request: Request) -> Response:
         await _release_async(key_id)
         return _error_response(500, "configuration_error", "Upstream master key is not configured.")
 
-    if upstream_protocol == "anthropic":
-        msg = "Image generation is not supported on Anthropic-only vaults."
+    if upstream_protocol in ("anthropic", "gemini"):
+        msg = "Image generation is not supported on Anthropic/Gemini-only vaults."
         await _release_with_error_async(key_id, requested_model, 400, msg)
         return _error_response(400, "unsupported_endpoint", msg)
 
@@ -774,6 +1123,9 @@ async def proxy_openai_images_generations(request: Request) -> Response:
     await _close_owned_client(client, owns_client)
 
     if not (200 <= upstream_res.status_code < 300):
+        _log_upstream_error(
+            provider, upstream_url, upstream_res.status_code, upstream_res.text, upstream_key
+        )
         status_out, code_out, msg_out = _map_upstream_status(upstream_res.status_code)
         await _release_with_error_async(
             key_id,

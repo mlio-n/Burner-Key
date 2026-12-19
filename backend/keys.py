@@ -1026,6 +1026,15 @@ def _build_master_test_probe(
         mock_base = settings.mock_upstream_url.strip().rstrip("/")
         return f"{mock_base}/health", {}, True
 
+    if protocol == "gemini" or provider == "gemini":
+        native_root = clean_base
+        for suffix in ("/chat/completions", "/v1beta/openai", "/openai", "/v1beta", "/v1"):
+            if native_root.endswith(suffix):
+                native_root = native_root[: -len(suffix)].rstrip("/")
+        probe_url = f"{native_root}/v1beta/models"
+        headers = {"x-goog-api-key": api_key} if api_key else {}
+        return probe_url, headers, False
+
     if protocol == "anthropic":
         probe_url = (
             f"{clean_base}/models"

@@ -2238,6 +2238,10 @@ body[data-auth="locked"] #quickEndpointBtn {
   margin-bottom: 12px;
 }
 
+.sim-custom-model {
+  margin-top: 6px;
+}
+
 /* ---------- Key Edit Modal, RPM Badge & Vault Actions ---------- */
 
 .rpm-tag {

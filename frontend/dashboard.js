@@ -140,8 +140,8 @@ function modelLabel(model) {
     .replace(/-(versatile|latest|instruct|preview)$/, "");
 }
 
-function selectKeyInSimulator(apiKey) {
-  window.dispatchEvent(new CustomEvent("burner:select-key", { detail: { apiKey } }));
+function selectKeyInSimulator(apiKey, provider = null) {
+  window.dispatchEvent(new CustomEvent("burner:select-key", { detail: { apiKey, provider } }));
 }
 
 function switchToSimulatorIfDashboard() {
@@ -448,7 +448,7 @@ function renderDrawer() {
         <div class="field-grid-2">
           <div class="field">
             <label class="label" for="keyProjectTag" data-i18n="drawer.projectLabel">Proje Etiketi</label>
-            <input id="keyProjectTag" class="input mono" type="text" maxlength="80" placeholder="banana-studio" />
+            <input id="keyProjectTag" class="input mono" type="text" maxlength="80" placeholder="my-project" />
           </div>
           <div class="field">
             <label class="label" for="keyOwnerEmail" data-i18n="drawer.ownerLabel">Sahip E-posta</label>
@@ -1247,7 +1247,7 @@ function renderEditModal() {
             </div>
             <div class="field">
               <label class="label" for="editKeyProjectTag" data-i18n="edit.projectTag">Project Tag</label>
-              <input id="editKeyProjectTag" class="input mono" type="text" maxlength="80" placeholder="banana-studio" />
+              <input id="editKeyProjectTag" class="input mono" type="text" maxlength="80" placeholder="my-project" />
             </div>
           </div>
 
@@ -1309,6 +1309,7 @@ export async function initDashboard() {
   syncCustomControls();
 
   let latestCreatedKey = "";
+  let latestCreatedProvider = null;
 
   const drawer = document.getElementById("keyDrawer");
   const backdrop = document.getElementById("drawerBackdrop");
@@ -1555,8 +1556,9 @@ Model    : ${sampleModel}
     );
   }
 
-  function showKeyBanner({ title, apiKey, allowedModels }) {
+  function showKeyBanner({ title, apiKey, allowedModels, provider = null }) {
     latestCreatedKey = apiKey || "";
+    latestCreatedProvider = provider || null;
     const models = Array.isArray(allowedModels) ? allowedModels : ["*"];
     state.configSampleModel =
       models.length && !models.includes("*") ? models[0] : "gpt-4o-mini";
@@ -1953,8 +1955,9 @@ Model    : ${sampleModel}
         title: t("banner.oneTime"),
         apiKey: created.api_key,
         allowedModels: created.allowed_models,
+        provider: created.provider,
       });
-      selectKeyInSimulator(created.api_key);
+      selectKeyInSimulator(created.api_key, created.provider);
       await refresh();
     } catch (err) {
       errEl.textContent = err.message || t("drawer.errCreate");
@@ -2040,7 +2043,7 @@ Model    : ${sampleModel}
 
   document.getElementById("sendToSimBtn").addEventListener("click", () => {
     if (!latestCreatedKey) return;
-    selectKeyInSimulator(latestCreatedKey);
+    selectKeyInSimulator(latestCreatedKey, latestCreatedProvider);
     closeDrawer();
     switchToSimulatorIfDashboard();
   });
@@ -2235,9 +2238,10 @@ Model    : ${sampleModel}
           title: t("banner.tplTitle", { name: tplName }),
           apiKey: created.api_key,
           allowedModels: created.allowed_models,
+          provider: created.provider,
         });
         openDrawer();
-        selectKeyInSimulator(created.api_key);
+        selectKeyInSimulator(created.api_key, created.provider);
         await refresh();
       } catch (err) {
         console.error("Template key create failed:", err);
@@ -2277,6 +2281,7 @@ Model    : ${sampleModel}
             : t("banner.byokMaskedTitle", { preview: row.key_preview }),
           apiKey: raw || "",
           allowedModels: row.allowed_models,
+          provider: row.provider,
         });
         openDrawer();
         setTimeout(() => document.getElementById("newKeyBanner")?.scrollIntoView({ behavior: "smooth", block: "nearest" }), 90);
@@ -2289,7 +2294,7 @@ Model    : ${sampleModel}
       const row = state.keys.find((k) => k.id === Number(testBtn.dataset.testId));
       const raw = row && rawKeyFor(row);
       if (raw) {
-        selectKeyInSimulator(raw);
+        selectKeyInSimulator(raw, row.provider);
         switchToSimulatorIfDashboard();
       }
       return;

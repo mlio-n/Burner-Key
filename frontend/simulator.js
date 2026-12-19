@@ -3,7 +3,14 @@
  * Owner: Utku
  */
 
-import { createKey, fetchModels, revokeKey, sendMessage } from "./api.js";
+import {
+  createKey,
+  fetchModels,
+  fetchProviders,
+  revokeKey,
+  sendMessage,
+  sendMessageStream,
+} from "./api.js";
 import { applyStaticI18n, t } from "./i18n.js";
 
 const VIEW_STORAGE_KEY = "burner:view";
@@ -73,16 +80,31 @@ export async function initSimulator() {
 
       <div class="sim-body">
         <div class="sim-controls">
+          <div class="field">
+            <label class="label" for="simApiKey"><span lang="en">Authorization: Bearer</span></label>
+            <input id="simApiKey" class="input mono" type="text" spellcheck="false" placeholder="brk_live_…" />
+          </div>
           <div class="sim-grid">
             <div class="field">
-              <label class="label" for="simApiKey"><span lang="en">Authorization: Bearer</span></label>
-              <input id="simApiKey" class="input mono" type="text" spellcheck="false" placeholder="brk_live_…" />
+              <label class="label" for="simProvider"><span data-i18n="sim.provider">${escapeHtml(t("sim.provider"))}</span></label>
+              <select id="simProvider" class="select">
+                <option value="mock">Mock / Test</option>
+              </select>
             </div>
             <div class="field">
-              <label class="label" for="simModel"><span>Model</span></label>
-              <select id="simModel" class="select">
+              <label class="label" for="simModel"><span data-i18n="sim.model">${escapeHtml(t("sim.model"))}</span></label>
+              <select id="simModel" class="select mono">
                 <option value="gpt-4o-mini">gpt-4o-mini</option>
               </select>
+              <input
+                id="simCustomModel"
+                class="input mono sim-custom-model"
+                type="text"
+                spellcheck="false"
+                data-i18n-placeholder="sim.customModelPlaceholder"
+                placeholder="${escapeHtml(t("sim.customModelPlaceholder"))}"
+                hidden
+              />
             </div>
           </div>
 
@@ -133,31 +155,110 @@ export async function initSimulator() {
   `;
   applyStaticI18n(root);
 
-  async function loadSimModels() {
-    try {
-      const models = await fetchModels();
-      const select = document.getElementById("simModel");
-      if (select && Array.isArray(models) && models.length) {
-        select.innerHTML = models
-          .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(modelLabel(m))}</option>`)
-          .join("");
-      }
-    } catch {
-      // Keep fallback option
+  const CUSTOM_MODEL_VALUE = "__custom__";
+  const keyInput = document.getElementById("simApiKey");
+  const providerSelect = document.getElementById("simProvider");
+  const modelSelect = document.getElementById("simModel");
+  const customModelInput = document.getElementById("simCustomModel");
+  const promptInput = document.getElementById("simPromptInput");
+  const consoleEl = document.getElementById("simConsole");
+  const loopBtn = document.getElementById("loopBugBtn");
+  const loopLabel = document.getElementById("loopBtnLabel");
+  const sendBtn = document.getElementById("simSendBtn");
+  const sendLabel = sendBtn?.querySelector("span[data-i18n]");
+  let isSending = false;
+
+  function setSendingState(sending) {
+    isSending = sending;
+    if (sendBtn) {
+      sendBtn.disabled = sending;
+      sendBtn.classList.toggle("is-busy", sending);
+    }
+    if (sendLabel) {
+      sendLabel.textContent = sending ? t("sim.sending") : t("sim.send");
     }
   }
+
+  let providers = [];
+  let fallbackModels = ["gpt-4o-mini"];
+  let pendingProvider = null;
+
+  function syncCustomModelInput(focusInput = false) {
+    const isCustom = modelSelect.value === CUSTOM_MODEL_VALUE;
+    customModelInput.hidden = !isCustom;
+    if (isCustom && focusInput) {
+      customModelInput.focus();
+    }
+  }
+
+  function getSelectedModel() {
+    if (modelSelect.value === CUSTOM_MODEL_VALUE) {
+      return customModelInput.value.trim();
+    }
+    return modelSelect.value.trim();
+  }
+
+  function renderModelOptions(providerId, preserveSelection = false) {
+    const prev = preserveSelection ? modelSelect.value : "";
+    const provider = providers.find((p) => p.id === providerId);
+    const list =
+      provider && Array.isArray(provider.models) && provider.models.length
+        ? provider.models
+        : fallbackModels;
+    const opts = list
+      .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`)
+      .join("");
+    modelSelect.innerHTML = `${opts}<option value="${CUSTOM_MODEL_VALUE}">${escapeHtml(t("sim.customModelOpt"))}</option>`;
+    if (prev && (prev === CUSTOM_MODEL_VALUE || list.includes(prev))) {
+      modelSelect.value = prev;
+    }
+    syncCustomModelInput(false);
+  }
+
+  function renderProviderOptions(preferredProvider = null) {
+    if (!providers.length) return;
+    const current = preferredProvider || pendingProvider || providerSelect.value;
+    providerSelect.innerHTML = providers
+      .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`)
+      .join("");
+    if (current && providers.some((p) => p.id === current)) {
+      providerSelect.value = current;
+    }
+    pendingProvider = null;
+    renderModelOptions(providerSelect.value, false);
+  }
+
+  async function loadSimModels() {
+    try {
+      const [provList, modelList] = await Promise.all([
+        fetchProviders().catch(() => []),
+        fetchModels().catch(() => []),
+      ]);
+      if (Array.isArray(modelList) && modelList.length) {
+        fallbackModels = modelList;
+      }
+      if (Array.isArray(provList) && provList.length) {
+        providers = provList;
+        renderProviderOptions();
+      } else {
+        renderModelOptions(providerSelect.value, false);
+      }
+    } catch {
+      // Keep fallback options
+    }
+  }
+
+  providerSelect.addEventListener("change", () => {
+    renderModelOptions(providerSelect.value, false);
+  });
+  modelSelect.addEventListener("change", () => {
+    syncCustomModelInput(true);
+  });
 
   window.addEventListener("burner:authenticated", loadSimModels);
   if (document.body.dataset.auth === "authenticated") {
     await loadSimModels();
   }
-
-  const keyInput = document.getElementById("simApiKey");
-  const modelSelect = document.getElementById("simModel");
-  const promptInput = document.getElementById("simPromptInput");
-  const consoleEl = document.getElementById("simConsole");
-  const loopBtn = document.getElementById("loopBugBtn");
-  const loopLabel = document.getElementById("loopBtnLabel");
 
   let events = [];
   let loopTimer = null;
@@ -177,6 +278,15 @@ export async function initSimulator() {
       keyInput.classList.remove("flash");
       void keyInput.offsetWidth;
       keyInput.classList.add("flash");
+    }
+    const targetProvider = e.detail?.provider ? String(e.detail.provider) : null;
+    if (targetProvider) {
+      if (providers.some((p) => p.id === targetProvider)) {
+        providerSelect.value = targetProvider;
+        renderModelOptions(targetProvider, false);
+      } else {
+        pendingProvider = targetProvider;
+      }
     }
   });
 
@@ -291,14 +401,84 @@ export async function initSimulator() {
   document.getElementById("simPromptForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const prompt = promptInput.value.trim();
-    if (!prompt || loopTimer) return;
-    await runProxyCall(modelSelect.value, prompt, t("sim.tagChat"));
+    const targetModel = getSelectedModel();
+    if (!prompt || loopTimer || isSending) return;
+    if (!targetModel) {
+      pushEvent({
+        ok: false,
+        status: 0,
+        errType: "NO_MODEL",
+        tag: t("sim.tagChat"),
+        model: "-",
+        text: t("sim.noModel"),
+      });
+      customModelInput.focus();
+      return;
+    }
+    const key = keyInput.value.trim();
+    if (!key) {
+      pushEvent({
+        ok: false,
+        status: 0,
+        errType: "NO_KEY",
+        tag: t("sim.tagChat"),
+        model: targetModel,
+        text: t("sim.noKey"),
+      });
+      return;
+    }
+
+    setSendingState(true);
+    const entry = {
+      time: new Date().toLocaleTimeString("tr-TR", { hour12: false }),
+      ok: true,
+      status: 200,
+      tag: t("sim.tagChat"),
+      model: targetModel,
+      tokens: 0,
+      text: "",
+    };
+    events = [entry, ...events.slice(0, 29)];
+    renderConsole();
+
+    try {
+      const res = await sendMessageStream(key, targetModel, prompt, {
+        onDelta: (delta) => {
+          entry.text += delta;
+          renderConsole();
+        },
+      });
+      entry.status = res.status;
+      if (res.ok) {
+        entry.ok = true;
+        entry.tokens = res.tokens || 0;
+        if (!entry.text) {
+          entry.text = res.text || t("sim.okFallback");
+        }
+      } else {
+        const err = res.data?.error || {};
+        entry.ok = false;
+        entry.errType = err.code || err.type || "api_error";
+        entry.text = err.message || t("sim.blockedFallback");
+      }
+      renderConsole();
+      window.dispatchEvent(new CustomEvent("burner:activity"));
+    } catch (err) {
+      entry.ok = false;
+      entry.status = 0;
+      entry.errType = "NETWORK";
+      entry.text = err?.message || t("sim.netFallback");
+      renderConsole();
+    } finally {
+      setSendingState(false);
+    }
   });
 
   const burnedBtn = document.getElementById("burnedKeyBtn");
   const burnedLabel = document.getElementById("burnedKeyLabel");
   burnedBtn.addEventListener("click", async () => {
     if (loopTimer || burnedBtn.disabled) return;
+    const targetModel = getSelectedModel() || "gpt-4o-mini";
     burnedBtn.disabled = true;
     burnedLabel.textContent = t("sim.burning");
     try {
@@ -313,7 +493,7 @@ export async function initSimulator() {
       pushEvent({
         info: true,
         tag: t("sim.tagKill"),
-        model: modelSelect.value,
+        model: targetModel,
         text: t("sim.burnedInfo", {
           id: String(demo.id).padStart(3, "0"),
           preview: demo.key_preview,
@@ -321,7 +501,7 @@ export async function initSimulator() {
       });
       window.dispatchEvent(new CustomEvent("burner:activity"));
       await runProxyCall(
-        modelSelect.value,
+        targetModel,
         t("sim.burnedPrompt"),
         t("sim.tagBurned"),
         demo.api_key
@@ -332,7 +512,7 @@ export async function initSimulator() {
         status: 0,
         errType: "DEMO",
         tag: t("sim.tagBurned"),
-        model: modelSelect.value,
+        model: targetModel,
         text: err.message || t("sim.burnedErr"),
       });
     } finally {
@@ -344,6 +524,20 @@ export async function initSimulator() {
   loopBtn.addEventListener("click", () => {
     if (loopTimer) {
       stopLoop();
+      return;
+    }
+
+    const targetModel = getSelectedModel();
+    if (!targetModel) {
+      pushEvent({
+        ok: false,
+        status: 0,
+        errType: "NO_MODEL",
+        tag: t("sim.tagLoop"),
+        model: "-",
+        text: t("sim.noModel"),
+      });
+      customModelInput.focus();
       return;
     }
 
@@ -359,7 +553,7 @@ export async function initSimulator() {
         count: String(loopCount).padStart(3, "0"),
       });
       const res = await runProxyCall(
-        modelSelect.value,
+        targetModel,
         `Agent loop retry #${loopCount}`,
         t("sim.tagLoop")
       );
@@ -372,6 +566,10 @@ export async function initSimulator() {
 
   window.addEventListener("burner:lang-change", () => {
     applyStaticI18n(root);
+    const customOpt = modelSelect.querySelector(`option[value="${CUSTOM_MODEL_VALUE}"]`);
+    if (customOpt) {
+      customOpt.textContent = t("sim.customModelOpt");
+    }
     if (DEFAULT_PROMPTS.has(promptInput.value.trim())) {
       promptInput.value = t("sim.defaultPrompt");
     }
@@ -380,6 +578,9 @@ export async function initSimulator() {
     }
     if (!burnedBtn.disabled) {
       burnedLabel.textContent = t("sim.burnedBtn");
+    }
+    if (sendLabel) {
+      sendLabel.textContent = isSending ? t("sim.sending") : t("sim.send");
     }
     renderConsole();
   });

@@ -169,7 +169,6 @@ export async function sendMessage(apiKey, model, message, extraBody = {}) {
     },
     body: JSON.stringify({
       model,
-      max_tokens: 256,
       stream: false,
       messages: [{ role: "user", content: message }],
       ...extraBody,
@@ -178,4 +177,95 @@ export async function sendMessage(apiKey, model, message, extraBody = {}) {
 
   const data = await res.json().catch(() => ({}));
   return { ok: res.ok, status: res.status, data };
+}
+
+export async function sendMessageStream(
+  apiKey,
+  model,
+  message,
+  { onDelta, extraBody = {} } = {}
+) {
+  const res = await fetch(`${API_BASE}/v1/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      stream: true,
+      messages: [{ role: "user", content: message }],
+      ...extraBody,
+    }),
+  });
+
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    return { ok: false, status: res.status, data };
+  }
+
+  const contentType = (res.headers.get("content-type") || "").toLowerCase();
+  if (!contentType.includes("text/event-stream") || !res.body) {
+    const data = await res.json().catch(() => ({}));
+    const text =
+      data?.choices?.[0]?.message?.content || data?.content?.[0]?.text || "";
+    if (text && typeof onDelta === "function") onDelta(text);
+    const usage = data?.usage || {};
+    const tokens =
+      usage.total_tokens ||
+      (usage.prompt_tokens || 0) + (usage.completion_tokens || 0) ||
+      (usage.input_tokens || 0) + (usage.output_tokens || 0);
+    return { ok: true, status: res.status, text, tokens, data };
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let fullText = "";
+  let tokens = 0;
+
+  const processLine = (rawLine) => {
+    const line = rawLine.trim();
+    if (!line.startsWith("data:")) return;
+    const payloadStr = line.slice(5).trim();
+    if (!payloadStr || payloadStr === "[DONE]") return;
+    let payload;
+    try {
+      payload = JSON.parse(payloadStr);
+    } catch {
+      return;
+    }
+    const delta = payload?.choices?.[0]?.delta?.content;
+    if (typeof delta === "string" && delta) {
+      fullText += delta;
+      if (typeof onDelta === "function") onDelta(delta);
+    }
+    const usage = payload?.usage;
+    if (usage && typeof usage === "object") {
+      const total =
+        usage.total_tokens ||
+        (usage.prompt_tokens || 0) + (usage.completion_tokens || 0) ||
+        (usage.input_tokens || 0) + (usage.output_tokens || 0);
+      if (total > 0) tokens = total;
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || "";
+    for (const line of lines) {
+      processLine(line);
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer) {
+    for (const line of buffer.split(/\r?\n/)) {
+      processLine(line);
+    }
+  }
+
+  return { ok: true, status: res.status, text: fullText, tokens };
 }

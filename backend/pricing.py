@@ -14,7 +14,7 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "models": [
             "claude-haiku-5-5",
             "gpt-4o-mini",
-            "gemini-3.8-flash",
+            "gemini-flash-latest",
         ],
     },
     "openai": {
@@ -37,21 +37,22 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
         "default_base_url": "https://api.anthropic.com",
         "key_hint": "sk-ant-...",
         "models": [
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5",
+            "claude-3-5-haiku-latest",
+            "claude-3-5-sonnet-latest",
             "claude-haiku-5-5",
-            "claude-sonnet-5-5",
-            "claude-opus-5-5",
-            "claude-fable-5-2",
         ],
     },
     "gemini": {
         "id": "gemini",
         "name": "Google Gemini",
-        "protocol": "openai",
-        "default_base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "key_hint": "AIza...",
+        "protocol": "gemini",
+        "default_base_url": "https://generativelanguage.googleapis.com",
+        "key_hint": "AIza... or AQ....",
         "models": [
-            "gemini-4-hydrogen",
-            "gemini-3.8-flash",
+            "gemini-flash-latest",
+            "gemini-2.5-flash",
             "gemini-2.5-pro",
             "gemini-2.0-flash",
         ],
@@ -116,6 +117,7 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gpt-4.1-mini": (0.40, 1.60),
     "o3-mini": (1.10, 4.40),
     # Google Gemini
+    "gemini-flash-latest": (0.15, 0.60),
     "gemini-4-hydrogen": (1.50, 7.50),  # paid-tier rate; free tier is $0 (ai.google.dev pricing)
     "gemini-3.8-flash": (0.75, 3.75),  # intro rate, valid through 2026-12-31 (ai.google.dev)
     "gemini-2.5-flash": (0.15, 0.60),
@@ -149,6 +151,9 @@ SUPPORTED_MODELS: list[str] = [
     "claude-fable-5-2",
     "gpt-4o-mini",
     "gpt-4o",
+    "gemini-flash-latest",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "llama-3.3-70b-versatile",
@@ -161,7 +166,7 @@ def detect_provider_from_key(raw_key: str) -> str:
     cleaned = (raw_key or "").strip()
     if cleaned.startswith("sk-ant-"):
         return "anthropic"
-    if cleaned.startswith("AIza"):
+    if cleaned.startswith(("AIza", "AQ.")):
         return "gemini"
     if cleaned.startswith("gsk_"):
         return "groq"
