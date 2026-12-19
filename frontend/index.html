@@ -36,6 +36,7 @@
         <div class="seg nav-tabs" role="group" aria-label="Tabs">
           <button data-view-mode="dashboard" type="button" aria-pressed="true" data-i18n="nav.dashboard">Dashboard</button>
           <button data-view-mode="simulator" type="button" aria-pressed="false" data-i18n="nav.simulator">Simulator</button>
+          <button data-view-mode="costs" type="button" aria-pressed="false" data-i18n="nav.costs">Costs</button>
         </div>
         <button
           data-view-mode="split"
@@ -122,6 +123,9 @@
     <section id="simulator-col">
       <div id="simulator-root"></div>
     </section>
+    <section id="costs-col">
+      <div id="costs-root"></div>
+    </section>
     <div
       id="splitResizer"
       class="col-resizer"
@@ -175,7 +179,6 @@
         <p id="authError" class="form-error" hidden></p>
         <button id="authSubmitBtn" type="submit" class="btn-primary btn-block">
           <span data-i18n="auth.loginBtn">Sign In</span>
-          <span aria-hidden="true">↵</span>
         </button>
       </form>
     </section>

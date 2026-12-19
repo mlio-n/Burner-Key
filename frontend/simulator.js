@@ -60,7 +60,7 @@ function setupViewToggle() {
   } catch {
     saved = null;
   }
-  applyMode(["dashboard", "simulator", "split"].includes(saved) ? saved : "dashboard");
+  applyMode(["dashboard", "simulator", "costs", "split"].includes(saved) ? saved : "dashboard");
 }
 
 export async function initSimulator() {
@@ -81,11 +81,35 @@ export async function initSimulator() {
       <div class="sim-body">
         <div class="sim-controls">
           <div class="field">
-            <label class="label" for="simSavedKeys"><span data-i18n="sim.savedKeysLabel">${escapeHtml(t("sim.savedKeysLabel"))}</span></label>
+            <label class="label" for="simApiKey"><span data-i18n="sim.apiKeyLabel">${escapeHtml(t("sim.apiKeyLabel"))}</span></label>
             <div class="sim-saved-row">
-              <select id="simSavedKeys" class="select mono">
-                <option value="">${escapeHtml(t("sim.savedKeysEmpty"))}</option>
-              </select>
+              <div id="simKeyCombo" class="key-combo">
+                <input
+                  id="simApiKey"
+                  class="input mono key-combo-input"
+                  type="text"
+                  role="combobox"
+                  aria-autocomplete="list"
+                  aria-expanded="false"
+                  aria-controls="simKeyMenu"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="brk_live_…"
+                />
+                <button
+                  id="simKeyChevron"
+                  type="button"
+                  class="key-combo-toggle"
+                  aria-label="${escapeHtml(t("sim.savedKeysLabel"))}"
+                  data-i18n-aria="sim.savedKeysLabel"
+                  aria-expanded="false"
+                >
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                    <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </button>
+                <div id="simKeyMenu" class="key-combo-menu" role="listbox" hidden></div>
+              </div>
               <button
                 id="simNewKeyBtn"
                 type="button"
@@ -99,10 +123,6 @@ export async function initSimulator() {
                 <span data-i18n="sim.newKeyShort">${escapeHtml(t("sim.newKeyShort"))}</span>
               </button>
             </div>
-          </div>
-          <div class="field">
-            <label class="label" for="simApiKey"><span data-i18n="sim.apiKeyLabel">${escapeHtml(t("sim.apiKeyLabel"))}</span></label>
-            <input id="simApiKey" class="input mono" type="text" spellcheck="false" placeholder="brk_live_…" />
           </div>
           <div class="sim-grid">
             <div class="field">
@@ -141,7 +161,6 @@ export async function initSimulator() {
             />
             <button id="simSendBtn" type="submit" class="btn-primary btn-send">
               <span data-i18n="sim.send">${escapeHtml(t("sim.send"))}</span>
-              <span aria-hidden="true">↵</span>
             </button>
           </form>
 
@@ -191,7 +210,9 @@ export async function initSimulator() {
   applyStaticI18n(root);
 
   const CUSTOM_MODEL_VALUE = "__custom__";
-  const savedKeysSelect = document.getElementById("simSavedKeys");
+  const keyCombo = document.getElementById("simKeyCombo");
+  const keyChevron = document.getElementById("simKeyChevron");
+  const keyMenu = document.getElementById("simKeyMenu");
   const simNewKeyBtn = document.getElementById("simNewKeyBtn");
   const keyInput = document.getElementById("simApiKey");
   const providerSelect = document.getElementById("simProvider");
@@ -205,55 +226,107 @@ export async function initSimulator() {
   const sendLabel = sendBtn?.querySelector("span[data-i18n]");
   let isSending = false;
   let savedKeys = [];
+  let menuOpen = false;
+  let activeIdx = -1;
 
-  function formatShortRemaining(expiresAt) {
-    if (!expiresAt) return t("sim.noExpiry");
+  function getRemainingInfo(expiresAt) {
+    if (!expiresAt) return { text: t("sim.noExpiry"), tone: "ok" };
     const ms = new Date(expiresAt).getTime() - Date.now();
-    if (Number.isNaN(ms)) return t("sim.noExpiry");
+    if (Number.isNaN(ms)) return { text: t("sim.noExpiry"), tone: "ok" };
     const mins = Math.floor(ms / 60_000);
-    if (mins < 1) return t("sim.timeLeft", { time: `<1${t("keys.unitMin")}` });
-    if (mins < 60) return t("sim.timeLeft", { time: `${mins}${t("keys.unitMin")}` });
+    const tone = mins < 2 ? "crit" : mins < 10 ? "warn" : "ok";
+    if (mins < 1) return { text: t("sim.timeLeft", { time: `<1${t("keys.unitMin")}` }), tone };
+    if (mins < 60) return { text: t("sim.timeLeft", { time: `${mins}${t("keys.unitMin")}` }), tone };
     const hours = Math.floor(mins / 60);
-    if (hours < 24) return t("sim.timeLeft", { time: `${hours}${t("keys.unitHour")}` });
+    if (hours < 24) return { text: t("sim.timeLeft", { time: `${hours}${t("keys.unitHour")}` }), tone };
     const days = Math.floor(hours / 24);
-    return t("sim.timeLeft", { time: `${days}${t("keys.unitDay")}` });
+    return { text: t("sim.timeLeft", { time: `${days}${t("keys.unitDay")}` }), tone };
   }
 
-  function renderSavedKeysOptions() {
-    if (!savedKeysSelect) return;
+  function syncActiveOption() {
+    if (!keyMenu) return;
+    keyMenu.querySelectorAll(".key-combo-opt").forEach((el, idx) => {
+      const isAct = idx === activeIdx;
+      el.classList.toggle("is-active", isAct);
+      if (isAct) {
+        el.scrollIntoView({ block: "nearest" });
+      }
+    });
+  }
+
+  function renderSavedKeysMenu() {
+    if (!keyMenu) return;
     if (!savedKeys.length) {
-      savedKeysSelect.innerHTML = `<option value="">${escapeHtml(t("sim.savedKeysEmpty"))}</option>`;
-      savedKeysSelect.disabled = true;
+      activeIdx = -1;
+      keyMenu.innerHTML = `<div class="key-combo-empty">${escapeHtml(t("sim.savedKeysEmpty"))}</div>`;
       return;
     }
-    savedKeysSelect.disabled = false;
     const currentKey = keyInput.value.trim();
-    const opts = savedKeys
-      .map((k) => {
+    keyMenu.innerHTML = savedKeys
+      .map((k, idx) => {
         const idTag = `#${String(k.id).padStart(3, "0")}`;
-        const provTag = k.provider ? ` (${k.provider})` : "";
-        const label = `${idTag} ${k.name}${provTag} · ${formatShortRemaining(k.expires_at)}`;
-        return `<option value="${escapeHtml(k.apiKey)}">${escapeHtml(label)}</option>`;
+        const prov = k.provider || "mock";
+        const { text, tone } = getRemainingInfo(k.expires_at);
+        const isSelected = k.apiKey === currentKey;
+        const isAct = idx === activeIdx;
+        return `<button
+          type="button"
+          class="key-combo-opt${isSelected ? " is-selected" : ""}${isAct ? " is-active" : ""}"
+          role="option"
+          aria-selected="${String(isSelected)}"
+          data-key-idx="${idx}"
+        >
+          <span class="key-combo-left">
+            <span class="key-combo-id mono">${escapeHtml(idTag)}</span>
+            <span class="key-combo-name">${escapeHtml(k.name)}</span>
+            <span class="key-combo-prov">${escapeHtml(prov)}</span>
+          </span>
+          <span class="key-combo-ttl mono is-${tone}">
+            <span class="key-combo-dot" aria-hidden="true"></span>
+            <span>${escapeHtml(text)}</span>
+          </span>
+        </button>`;
       })
       .join("");
-    savedKeysSelect.innerHTML = `<option value="">${escapeHtml(t("sim.savedKeysPick"))}</option>${opts}`;
-    savedKeysSelect.value = savedKeys.some((k) => k.apiKey === currentKey) ? currentKey : "";
   }
 
-  simNewKeyBtn?.addEventListener("click", () => {
-    window.dispatchEvent(new CustomEvent("burner:open-drawer"));
-  });
+  function openMenu() {
+    if (!keyMenu || !keyCombo || !keyChevron) return;
+    menuOpen = true;
+    const currentKey = keyInput.value.trim();
+    const selIdx = savedKeys.findIndex((k) => k.apiKey === currentKey);
+    activeIdx = selIdx >= 0 ? selIdx : savedKeys.length ? 0 : -1;
+    renderSavedKeysMenu();
+    keyMenu.hidden = false;
+    keyCombo.classList.add("is-open");
+    keyInput.setAttribute("aria-expanded", "true");
+    keyChevron.setAttribute("aria-expanded", "true");
+    syncActiveOption();
+  }
 
-  savedKeysSelect?.addEventListener("change", () => {
-    const chosenKey = savedKeysSelect.value;
-    if (!chosenKey) return;
-    const match = savedKeys.find((k) => k.apiKey === chosenKey);
-    keyInput.value = chosenKey;
+  function closeMenu() {
+    if (!keyMenu || !keyCombo || !keyChevron) return;
+    menuOpen = false;
+    activeIdx = -1;
+    keyMenu.hidden = true;
+    keyCombo.classList.remove("is-open");
+    keyInput.setAttribute("aria-expanded", "false");
+    keyChevron.setAttribute("aria-expanded", "false");
+  }
+
+  function toggleMenu() {
+    if (menuOpen) closeMenu();
+    else openMenu();
+  }
+
+  function selectSavedKey(match) {
+    if (!match) return;
+    keyInput.value = match.apiKey;
     announceSimKey();
     keyInput.classList.remove("flash");
     void keyInput.offsetWidth;
     keyInput.classList.add("flash");
-    if (match?.provider) {
+    if (match.provider) {
       if (providers.some((p) => p.id === match.provider)) {
         providerSelect.value = match.provider;
         renderModelOptions(match.provider, false);
@@ -261,18 +334,92 @@ export async function initSimulator() {
         pendingProvider = match.provider;
       }
     }
+    closeMenu();
+    keyInput.focus();
+  }
+
+  function handleComboKeydown(e) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (!menuOpen) {
+        openMenu();
+      } else if (savedKeys.length) {
+        activeIdx = (activeIdx + 1) % savedKeys.length;
+        syncActiveOption();
+      }
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!menuOpen) {
+        openMenu();
+      } else if (savedKeys.length) {
+        activeIdx = (activeIdx - 1 + savedKeys.length) % savedKeys.length;
+        syncActiveOption();
+      }
+      return;
+    }
+    if (e.key === "Enter" && menuOpen && activeIdx >= 0 && savedKeys[activeIdx]) {
+      e.preventDefault();
+      selectSavedKey(savedKeys[activeIdx]);
+      return;
+    }
+    if (e.key === "Escape" && menuOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu();
+    }
+  }
+
+  simNewKeyBtn?.addEventListener("click", () => {
+    closeMenu();
+    window.dispatchEvent(new CustomEvent("burner:open-drawer"));
+  });
+
+  keyChevron?.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    toggleMenu();
+    keyInput.focus();
+  });
+
+  keyInput.addEventListener("keydown", handleComboKeydown);
+  keyChevron?.addEventListener("keydown", handleComboKeydown);
+
+  keyMenu?.addEventListener("mousedown", (e) => {
+    const opt = e.target.closest("button[data-key-idx]");
+    if (!opt) return;
+    e.preventDefault();
+    const idx = Number(opt.dataset.keyIdx);
+    selectSavedKey(savedKeys[idx]);
+  });
+
+  keyMenu?.addEventListener("mousemove", (e) => {
+    const opt = e.target.closest("button[data-key-idx]");
+    if (!opt) return;
+    const idx = Number(opt.dataset.keyIdx);
+    if (idx !== activeIdx) {
+      activeIdx = idx;
+      syncActiveOption();
+    }
+  });
+
+  document.addEventListener("pointerdown", (e) => {
+    if (menuOpen && keyCombo && !keyCombo.contains(e.target)) {
+      closeMenu();
+    }
   });
 
   window.addEventListener("burner:saved-keys", (e) => {
     savedKeys = Array.isArray(e.detail?.keys) ? e.detail.keys : [];
-    renderSavedKeysOptions();
+    renderSavedKeysMenu();
   });
 
   setInterval(() => {
-    if (savedKeys.length) renderSavedKeysOptions();
+    if (savedKeys.length && menuOpen) renderSavedKeysMenu();
   }, 30_000);
 
-  renderSavedKeysOptions();
+  renderSavedKeysMenu();
   window.dispatchEvent(new CustomEvent("burner:request-saved-keys"));
 
   function setSendingState(sending) {
@@ -377,9 +524,7 @@ export async function initSimulator() {
   // Tell the dashboard what's in X-API-Key so its Test buttons know which key is loaded.
   const announceSimKey = () => {
     const val = keyInput.value.trim();
-    if (savedKeysSelect && savedKeys.length) {
-      savedKeysSelect.value = savedKeys.some((k) => k.apiKey === val) ? val : "";
-    }
+    if (menuOpen) renderSavedKeysMenu();
     window.dispatchEvent(
       new CustomEvent("burner:sim-key", { detail: { apiKey: val } })
     );
@@ -702,7 +847,7 @@ export async function initSimulator() {
     if (sendLabel) {
       sendLabel.textContent = isSending ? t("sim.sending") : t("sim.send");
     }
-    renderSavedKeysOptions();
+    renderSavedKeysMenu();
     renderConsole();
   });
 

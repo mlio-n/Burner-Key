@@ -336,24 +336,6 @@ function renderShell(root) {
         </article>
       </section>
 
-      <section class="panel panel-projects" aria-label="Proje maliyet özeti">
-        <header class="panel-head">
-          <div class="panel-title-group">
-            <h2 data-i18n="proj.title">Proje Maliyet Özeti</h2>
-            <span id="planPill" class="plan-pill">Community</span>
-          </div>
-          <button id="exportCsvBtn" type="button" class="btn-csv" data-i18n-title="proj.csvTitle" title="Log ve maliyet verilerini CSV olarak indir">
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
-              <path d="M8 2.5v7.5m0 0-3-3m3 3 3-3M2.75 11.5v1.25c0 .41.34.75.75.75h9c.41 0 .75-.34.75-.75V11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-            <span id="exportCsvLabel" data-i18n="proj.csvBtn">CSV İndir</span>
-          </button>
-        </header>
-        <div id="projectsSummaryBody" class="projects-strip">
-          <span class="projects-empty" data-i18n="proj.empty">Henüz proje verisi yok.</span>
-        </div>
-      </section>
-
       <div class="dash-main">
         <section class="panel panel-keys">
           <header class="panel-head">
@@ -638,7 +620,6 @@ function renderDrawer() {
 
         <button id="createKeyBtn" type="submit" class="btn-primary btn-block">
           <span data-i18n="drawer.createBtn">Anahtar Üret</span>
-          <span aria-hidden="true">↵</span>
         </button>
 
         <section id="newKeyBanner" class="reveal" hidden>
@@ -1074,6 +1055,42 @@ function renderKpis() {
   if (blockedEl) blockedEl.textContent = String(blockedCount);
 }
 
+function renderCostsShell() {
+  const host = document.getElementById("costs-root");
+  if (!host) return;
+  host.innerHTML = `
+    <section class="panel panel-costs" aria-label="Proje maliyet özeti">
+      <header class="panel-head">
+        <div class="panel-title-group">
+          <h2 data-i18n="proj.title">Project Cost Summary</h2>
+          <span id="planPill" class="plan-pill">Community</span>
+        </div>
+        <button id="exportCsvBtn" type="button" class="btn-csv" data-i18n-title="proj.csvTitle" title="Download logs and cost data as CSV">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+            <path d="M8 2.5v7.5m0 0-3-3m3 3 3-3M2.75 11.5v1.25c0 .41.34.75.75.75h9c.41 0 .75-.34.75-.75V11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span id="exportCsvLabel" data-i18n="proj.csvBtn">Export CSV</span>
+        </button>
+      </header>
+      <div class="panel-body">
+        <table class="tbl costs-tbl">
+          <thead>
+            <tr>
+              <th data-i18n="costs.colProject">Project Tag</th>
+              <th data-i18n="costs.colRequests">Requests</th>
+              <th data-i18n="costs.colKeys">Active / Burned Keys</th>
+              <th class="r" data-i18n="costs.colCost">Cost</th>
+            </tr>
+          </thead>
+          <tbody id="costsTableBody">
+            <tr class="empty"><td colspan="4" data-i18n="proj.empty">No project data yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  `;
+}
+
 function renderProjects() {
   const pill = document.getElementById("planPill");
   if (pill) {
@@ -1088,32 +1105,32 @@ function renderProjects() {
     pill.textContent = label;
     pill.classList.toggle("is-paid", state.plan !== "community");
   }
-  const host = document.getElementById("projectsSummaryBody");
-  if (!host) return;
+  const tbody = document.getElementById("costsTableBody");
+  if (!tbody) return;
   const list = Array.isArray(state.projectAnalytics) ? state.projectAnalytics : [];
   if (!list.length) {
-    host.innerHTML = `<span class="projects-empty">${escapeHtml(t("proj.empty"))}</span>`;
+    tbody.innerHTML = `<tr class="empty"><td colspan="4">${escapeHtml(t("proj.empty"))}</td></tr>`;
     return;
   }
-  host.innerHTML = list
+  tbody.innerHTML = list
     .map(
       (p) => `
-      <div class="proj-chip" title="${escapeHtml(
+      <tr title="${escapeHtml(
         t("proj.chipTitle", {
           budget: formatUsd4(p.total_budget_usd),
           count: p.key_count,
         })
       )}">
-        <span class="proj-tag mono">#${escapeHtml(p.project_tag)}</span>
-        <strong class="mono">${formatUsd4(p.total_spent_usd)}</strong>
-        <span class="proj-meta">${escapeHtml(
-          t("proj.meta", {
-            reqs: Number(p.request_count) || 0,
+        <td><span class="proj-tag mono">#${escapeHtml(p.project_tag)}</span></td>
+        <td class="mono">${Number(p.request_count) || 0}</td>
+        <td class="muted">${escapeHtml(
+          t("costs.keysCell", {
             active: Number(p.active_keys) || 0,
             revoked: Number(p.revoked_keys) || 0,
           })
-        )}</span>
-      </div>`
+        )}</td>
+        <td class="r mono cost-strong">${formatUsd4(p.total_spent_usd)}</td>
+      </tr>`
     )
     .join("");
 }
@@ -1372,6 +1389,7 @@ export async function initDashboard() {
   if (!root) return;
   state.rawKeys = loadRawKeys();
   renderShell(root);
+  renderCostsShell();
   renderDrawer();
   renderEditModal();
   syncCustomControls();
@@ -2702,6 +2720,7 @@ Model    : ${sampleModel}
 
   window.addEventListener("burner:lang-change", () => {
     applyStaticI18n(root);
+    applyStaticI18n(document.getElementById("costs-root"));
     applyStaticI18n(document.getElementById("drawer-root"));
     applyStaticI18n(document.getElementById("modal-root"));
     rowSigs.clear();
@@ -2720,6 +2739,7 @@ Model    : ${sampleModel}
   });
 
   applyStaticI18n(root);
+  applyStaticI18n(document.getElementById("costs-root"));
   applyStaticI18n(document.getElementById("drawer-root"));
   applyStaticI18n(document.getElementById("modal-root"));
   syncPublicUrlUI();

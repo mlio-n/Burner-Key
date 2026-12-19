@@ -22,6 +22,7 @@
   --green: #22c55e;
   --green-soft: rgba(34, 197, 94, 0.12);
   --green-border: rgba(34, 197, 94, 0.28);
+  --amber: #f59e0b;
   --red: #ef4444;
   --red-soft: rgba(239, 68, 68, 0.12);
   --red-border: rgba(239, 68, 68, 0.32);
@@ -57,6 +58,7 @@
   --green: #16a34a;
   --green-soft: rgba(22, 163, 74, 0.1);
   --green-border: rgba(22, 163, 74, 0.26);
+  --amber: #d97706;
   --red: #dc2626;
   --red-soft: rgba(220, 38, 38, 0.09);
   --red-border: rgba(220, 38, 38, 0.28);
@@ -496,8 +498,10 @@ code {
 
 #dashboard-col,
 #simulator-col,
+#costs-col,
 #dashboard-root,
-#simulator-root {
+#simulator-root,
+#costs-root {
   min-height: 0;
   min-width: 0;
   display: flex;
@@ -506,8 +510,10 @@ code {
 
 #dashboard-root,
 #simulator-root,
+#costs-root,
 #dashboard-root > *,
-#simulator-root > * {
+#simulator-root > *,
+#costs-root > * {
   flex: 1;
   min-height: 0;
 }
@@ -517,13 +523,31 @@ body[data-view="dashboard"] #workspace {
 }
 
 body[data-view="dashboard"] #simulator-col,
-body[data-view="simulator"] #dashboard-col {
+body[data-view="dashboard"] #costs-col,
+body[data-view="simulator"] #dashboard-col,
+body[data-view="simulator"] #costs-col,
+body[data-view="split"] #costs-col,
+body[data-view="costs"] #dashboard-col,
+body[data-view="costs"] #simulator-col {
   display: none;
 }
 
 body[data-view="simulator"] #workspace {
   grid-template-columns: minmax(0, 1fr);
   max-width: 1080px;
+}
+
+body[data-view="costs"] #workspace {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.panel-costs .panel-body {
+  overflow: auto;
+}
+
+.costs-tbl .cost-strong {
+  font-weight: 600;
+  color: var(--text);
 }
 
 body[data-view="split"] #workspace {
@@ -1257,9 +1281,9 @@ body.is-resizing {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: 8px;
   height: 34px;
-  padding: 0 13px;
+  padding: 0 14px;
   border: 1px solid transparent;
   border-radius: 8px;
   background: var(--accent);
@@ -1278,12 +1302,16 @@ body.is-resizing {
 .btn-primary.btn-block {
   width: 100%;
   height: 38px;
-  justify-content: space-between;
+  justify-content: center;
   padding: 0 14px;
 }
 
 .btn-primary:hover:not(:disabled) {
   opacity: 0.9;
+}
+
+.btn-primary:active:not(:disabled) {
+  transform: scale(0.99);
 }
 
 .btn-primary:disabled {
@@ -1292,7 +1320,25 @@ body.is-resizing {
 }
 
 .btn-primary.is-busy:disabled {
+  opacity: 0.85;
   cursor: wait;
+}
+
+.btn-primary.is-busy::before {
+  content: "";
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  border: 2px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-top-color: currentColor;
+  animation: btn-spin 0.65s linear infinite;
+  flex: none;
+}
+
+@keyframes btn-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .btn-secondary {
@@ -1824,6 +1870,7 @@ tr.is-dead .k-name-text {
 
 .btn-send {
   flex: none;
+  min-width: 104px;
   height: 36px;
   padding: 0 14px;
 }
@@ -1849,9 +1896,176 @@ tr.is-dead .k-name-text {
   gap: 8px;
 }
 
-.sim-saved-row .select {
+.key-combo {
+  position: relative;
   flex: 1 1 auto;
   min-width: 0;
+}
+
+.key-combo-input {
+  width: 100%;
+  padding-right: 36px;
+}
+
+.key-combo-toggle {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.key-combo-toggle:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.key-combo-toggle svg {
+  transition: transform 0.15s ease;
+}
+
+.key-combo.is-open .key-combo-toggle svg {
+  transform: rotate(180deg);
+}
+
+.key-combo-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  z-index: 40;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+}
+
+.key-combo-menu[hidden] {
+  display: none;
+}
+
+.key-combo-opt {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.key-combo-opt:hover,
+.key-combo-opt.is-active {
+  background: var(--magenta-soft);
+  border-color: var(--magenta-border);
+}
+
+.key-combo-opt.is-selected {
+  background: var(--magenta-soft);
+}
+
+.key-combo-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.key-combo-id {
+  flex: none;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.key-combo-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.key-combo-prov {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-subtle);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.key-combo-ttl {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.key-combo-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--green);
+}
+
+.key-combo-ttl.is-ok {
+  color: var(--text-muted);
+}
+
+.key-combo-ttl.is-warn {
+  color: var(--amber);
+}
+
+.key-combo-ttl.is-warn .key-combo-dot {
+  background: var(--amber);
+}
+
+.key-combo-ttl.is-crit {
+  color: var(--red);
+}
+
+.key-combo-ttl.is-crit .key-combo-dot {
+  background: var(--red);
+}
+
+.key-combo-empty {
+  padding: 14px 12px;
+  color: var(--text-subtle);
+  font-size: 12px;
+  text-align: center;
+  line-height: 1.4;
 }
 
 .sim-new-btn {
@@ -1859,6 +2073,17 @@ tr.is-dead .k-name-text {
   height: 34px;
   padding: 0 10px;
   font-size: 12px;
+}
+
+@media (max-width: 760px) {
+  .key-combo-opt {
+    gap: 6px;
+    padding: 8px;
+  }
+
+  .key-combo-prov {
+    display: none;
+  }
 }
 
 .scen-group {
