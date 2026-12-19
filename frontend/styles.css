@@ -708,21 +708,27 @@ body.is-resizing {
 .btn-revoke-all {
   height: 28px;
   padding: 0 10px;
-  border: 1px solid var(--red-border);
+  border: 1px solid var(--border);
   border-radius: 7px;
-  background: var(--red-soft);
-  color: var(--red);
+  background: var(--surface);
+  color: var(--text-muted);
   font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
   transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
-.btn-revoke-all:hover:not(:disabled),
+.btn-revoke-all:hover:not(:disabled) {
+  border-color: var(--red-border);
+  background: var(--red-soft);
+  color: var(--red);
+}
+
 .btn-revoke-all.confirm {
-  background: var(--red);
-  border-color: var(--red);
-  color: #ffffff;
+  border-color: var(--red-border);
+  background: var(--red-soft);
+  color: var(--red);
+  font-weight: 600;
 }
 
 .btn-revoke-all:disabled {
@@ -1656,7 +1662,7 @@ tr.is-dead .k-name-text {
   font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
 .burn:hover:not(:disabled) {
@@ -1669,6 +1675,7 @@ tr.is-dead .k-name-text {
   background: var(--red);
   border-color: var(--red);
   color: #ffffff;
+  font-weight: 600;
 }
 
 .burn:disabled {

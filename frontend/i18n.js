@@ -85,7 +85,7 @@ const DICT = {
     "keys.statusExpired": "Süresi Doldu",
     "keys.statusBudget": "Kota Doldu",
     "keys.statusReqLimit": "İstek Doldu",
-    "keys.burn": "Yak",
+    "keys.burn": "Burn",
     "keys.burnConfirm": "Onayla?",
     "keys.burning": "Yakılıyor…",
     "keys.burned": "Yakıldı",
