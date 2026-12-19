@@ -18,7 +18,14 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from auth import error_payload
-from keys import add_spend, check_key, get_db, get_upstream_target, release_reservation
+from keys import (
+    add_spend,
+    check_key,
+    get_db,
+    get_upstream_target,
+    release_reservation,
+    release_reservation_with_error,
+)
 from pricing import SUPPORTED_MODELS
 
 router = APIRouter(tags=["proxy"])
@@ -276,6 +283,15 @@ async def _release_async(key_id: int) -> None:
         await asyncio.to_thread(release_reservation, key_id)
 
 
+async def _release_with_error_async(
+    key_id: int, model: str | None, status_code: int, error_message: str
+) -> None:
+    with anyio.CancelScope(shield=True):
+        await asyncio.to_thread(
+            release_reservation_with_error, key_id, model, status_code, error_message
+        )
+
+
 async def _add_spend_async(
     key_id: int, model: str, input_tokens: int, output_tokens: int
 ) -> None:
@@ -330,16 +346,26 @@ async def _handle_openai_stream(
     try:
         req = client.build_request("POST", upstream_url, headers=headers, json=forward_body)
         upstream_res = await client.send(req, stream=True)
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
         await _close_owned_client(client, owns_client)
-        await _release_async(key_id)
+        log_msg = (
+            "Upstream request timed out."
+            if isinstance(exc, httpx.TimeoutException)
+            else "Upstream provider is unreachable."
+        )
+        await _release_with_error_async(key_id, model, 502, log_msg)
         return _error_response(502, "upstream_unreachable", "Upstream provider is unreachable.")
 
     if not (200 <= upstream_res.status_code < 300):
         await upstream_res.aclose()
         await _close_owned_client(client, owns_client)
-        await _release_async(key_id)
         status_out, code_out, msg_out = _map_upstream_status(upstream_res.status_code)
+        await _release_with_error_async(
+            key_id,
+            model,
+            status_out,
+            f"Upstream HTTP {upstream_res.status_code}: {msg_out}",
+        )
         return _error_response(status_out, code_out, msg_out)
 
     expires_at = await asyncio.to_thread(_fetch_key_expiry_sync, key_id)
@@ -350,6 +376,7 @@ async def _handle_openai_stream(
         completion_tokens: int | None = None
         output_chars = 0
         saw_content = False
+        stream_error: str | None = None
         last_revoke_check = time.monotonic()
 
         try:
@@ -384,7 +411,13 @@ async def _handle_openai_stream(
                                 saw_content = True
 
                 yield f"{line}\n"
-        except (httpx.HTTPError, asyncio.CancelledError):
+        except httpx.HTTPError as exc:
+            stream_error = (
+                "Upstream stream timed out."
+                if isinstance(exc, httpx.TimeoutException)
+                else "Upstream stream interrupted."
+            )
+        except asyncio.CancelledError:
             pass
         finally:
             with anyio.CancelScope(shield=True):
@@ -409,6 +442,8 @@ async def _handle_openai_stream(
                             _estimate_prompt_tokens(forward_body),
                             max(1, math.ceil(output_chars / 4)),
                         )
+                    elif stream_error is not None:
+                        await _release_with_error_async(key_id, model, 502, stream_error)
                     else:
                         await _release_async(key_id)
 
@@ -508,26 +543,40 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
 
     try:
         upstream_res = await client.post(upstream_url, headers=headers, json=forward_body)
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
         await _close_owned_client(client, owns_client)
-        await _release_async(key_id)
+        log_msg = (
+            "Upstream request timed out."
+            if isinstance(exc, httpx.TimeoutException)
+            else "Upstream provider is unreachable."
+        )
+        await _release_with_error_async(key_id, requested_model, 502, log_msg)
         return _error_response(502, "upstream_unreachable", "Upstream provider is unreachable.")
 
     await _close_owned_client(client, owns_client)
 
     if not (200 <= upstream_res.status_code < 300):
-        await _release_async(key_id)
         status_out, code_out, msg_out = _map_upstream_status(upstream_res.status_code)
+        await _release_with_error_async(
+            key_id,
+            requested_model,
+            status_out,
+            f"Upstream HTTP {upstream_res.status_code}: {msg_out}",
+        )
         return _error_response(status_out, code_out, msg_out)
 
     try:
         raw_response = upstream_res.json()
     except ValueError:
-        await _release_async(key_id)
+        await _release_with_error_async(
+            key_id, requested_model, 502, "Upstream returned invalid JSON."
+        )
         return _error_response(502, "upstream_invalid_response", "Upstream returned invalid JSON.")
 
     if not isinstance(raw_response, dict):
-        await _release_async(key_id)
+        await _release_with_error_async(
+            key_id, requested_model, 502, "Upstream returned unexpected payload."
+        )
         return _error_response(
             502, "upstream_invalid_response", "Upstream returned unexpected payload."
         )

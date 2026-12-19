@@ -1,224 +1,311 @@
-# 🔥 Burner Key — Evrensel AI BYOK Reverse Proxy & Kontrol Paneli
+# 🔥 Burner Key — AI BYOK Reverse Proxy & Kontrol Paneli
 
 > **Tek cümleyle ne yapar?**  
-> 3. parti BYOK (Bring Your Own Key) uygulamalarına gerçek AI API anahtarınızı (**OpenAI, Claude, Google Gemini, Groq, DeepSeek, OpenRouter veya Ollama**) vermek yerine; **bütçe limitli, süreli (TTL), izinli model kısıtlı ve tek tıkla yakılabilen (Kill Switch)** geçici `brk_live_...` anahtarları üretir ve tüm AI trafiğini güvenli bir reverse proxy üzerinden geçirir.
+> 3. parti BYOK (Bring Your Own Key) uygulamalarına gerçek AI API anahtarınızı (**OpenAI, OpenRouter, Anthropic Claude, Google Gemini, Groq, DeepSeek veya Ollama**) vermek yerine; **bütçe limitli, süreli (TTL), izinli model kısıtlı ve tek tıkla yakılabilen (Kill Switch)** geçici `brk_live_...` anahtarları üretir ve tüm trafiği tek bir Zero-Ops Python/SQLite reverse proxy üzerinden geçirir.
 
 ---
 
-## 🎯 Problem ve Çözüm
+## ✨ Öne Çıkan Özellikler
 
-Birçok AI aracı (Cursor, ajan framework'leri, 3. parti web uygulamaları) sizden kendi API anahtarınızı ister. Gerçek anahtarınızı verdiğinizde:
-- Uygulamadaki bir **sonsuz döngü bug'ı** faturanızı dakikalar içinde tüketebilir.
-- Uygulama sizin izniniz olmadan **pahalı modellere** (ör. Opus / GPT-4o) istek atabilir.
-- Tek bir uygulama için anahtarı durdurmak istediğinizde tüm projelerdeki anahtarı iptal etmek zorunda kalırsınız.
+- **Zero-Ops Tek Süreç Mimari:** Postgres/Redis gerekmez; FastAPI + SQLite (WAL + `BEGIN IMMEDIATE` atomik rezervasyon) + paylaşılan `httpx.AsyncClient` bağlantı havuzu.
+- **Gerçek SSE Passthrough:** `/v1/chat/completions` için `stream: true` isteklerini tamponlamadan anlık aktarır, akış sırasında `Kill Switch` / TTL dolumunu izler ve `stream_options.include_usage` ile maliyet hesaplar.
+- **Fernet Şifreli Master Key Kasası:** Gerçek sağlayıcı anahtarlarınız `BURNER_ENCRYPTION_KEY` ile şifrelenerek SQLite'ta saklanır, istemcilere asla gönderilmez.
+- **Admin Kimlik Doğrulama:** Tüm `/admin/*` uçları `BURNER_ADMIN_SECRET` tabanlı `HttpOnly` + `SameSite=Lax` oturum çerezi (arayüzden giriş) veya `Authorization: Bearer` başlığı ile korunur; IP bazlı login rate-limiting ve CSRF origin kontrolü içerir.
+- **SDK Dostu HTTP `402` Bütçe Limiti:** Bütçe aşıldığında `429` yerine **`402 Payment Required` (`budget_exceeded`)** döner; böylece OpenAI/JS SDK'ları otomatik retry döngüsüne girmez.
+- **Sansürlenmiş Hata & Canlı Log Görünürlüğü:** Upstream `4xx/5xx`, timeout ve ağ hataları iç URL veya anahtar sızdırmadan istemciye döndürülür ve anında `request_logs` tablosuna (canlı panele) kaydedilir.
+- **Build Adımı Olmayan Arayüz:** Koyu tema öncelikli Vanilla JS + CSS kontrol paneli ve gömülü `/v1/chat/completions` simülatörü.
 
-**Burner Key**, hem **OpenAI (`/v1/chat/completions`)** hem **Anthropic (`/v1/messages`)** uyumlu evrensel bir proxy olarak araya girer:
-- Gerçek anahtarlarınız **Fernet ile şifrelenerek Master Key Kasası'nda** saklanır, dışarı asla çıkmaz.
-- 3. parti uygulama yalnızca geçici `brk_live_...` anahtarını görür.
-- Uygulama OpenAI formatında istek atıp arka planda Claude/Gemini kullanabilir (veya tersi) — proxy protokolü otomatik çevirir.
+---
+
+## 🏗️ Sistem Mimarisi
+
+```text
+┌──────────────────────────────────────────────────────────────────┐
+│  BYOK Uygulaması (Cursor / Cline / OpenAI SDK) veya Simülatör    │
+│  POST /v1/chat/completions  (Authorization: Bearer brk_live_...) │
+│  GET  /v1/models            (Authorization: Bearer brk_live_...) │
+└───────────────────────────────┬──────────────────────────────────┘
+                                ▼
+┌──────────────────────────────────────────────────────────────────┐
+│            Burner Key Reverse Proxy & Admin Panel (:8000)        │
+│                                                                  │
+│  • Admin UI Auth: /admin/auth/login -> HttpOnly Session Cookie   │
+│  • Proxy Kontrolleri (SQLite BEGIN IMMEDIATE atomik kilit):      │
+│      1. Anahtar aktif & geçerli mi? ──▶ Hayır: 401               │
+│      2. Süre (TTL) dolmuş mu?       ──▶ Evet:  401               │
+│      3. Model izinli listede mi?    ──▶ Hayır: 403               │
+│      4. Bütçe / rezervasyon dolu mu?──▶ Evet:  402               │
+│                                                                  │
+│  🔐 Master Key çözülür ──▶ Gerçek SSE / JSON passthrough         │
+│  💰 Token usage ile maliyet düşülür, hatalar request_logs'a      │
+│     sansürlenerek yazılır (400 / 404 / 429 / 502)                │
+└───────────────────────────────┬──────────────────────────────────┘
+                                │
+             ┌──────────────────┼──────────────────┐
+             ▼                  ▼                  ▼
+      Mock AI (:8001)     OpenAI / OpenRouter   Anthropic Claude
+      (Ücretsiz SSE Test) Gemini / Groq / DeepSeek (/v1/messages)
+```
 
 ---
 
 ## 🌐 Desteklenen Sağlayıcılar
 
-| Sağlayıcı ID | İsim | Protokol | Anahtar Öneki (Otomatik Algılama) |
+| Sağlayıcı ID | İsim | Protokol | Anahtar Öneki |
 | :--- | :--- | :--- | :--- |
-| `mock` | Mock / Test Sunucusu (Ücretsiz) | Mock | `sk-mock...` (varsayılan test kasası) |
+| `mock` | Mock / Test Sunucusu (Ücretsiz) | Mock | `sk-mock...` (`BURNER_ENABLE_MOCK_VAULT=true`) |
 | `openai` | OpenAI | OpenAI | `sk-...`, `sk-proj-...` |
+| `openrouter` | OpenRouter | OpenAI Uyumlu | `sk-or-v1-...` |
 | `anthropic` | Anthropic (Claude) | Anthropic | `sk-ant-...` |
 | `gemini` | Google Gemini | OpenAI Uyumlu | `AIza...` |
 | `groq` | Groq | OpenAI Uyumlu | `gsk_...` |
 | `deepseek` | DeepSeek | OpenAI Uyumlu | `sk-...` |
-| `openrouter` | OpenRouter | OpenAI Uyumlu | `sk-or-v1-...` |
 | `custom` | Özel (Ollama / Yerel LLM) | OpenAI Uyumlu | İsteğe bağlı |
 
----
-
-## 🏗️ Sistem Mimarisi (Nasıl Çalışır?)
-
-```text
-┌──────────────────────────────────────────────────────────┐
-│  3. Parti BYOK Uygulaması / Simülatör                    │
-│  POST /v1/chat/completions  (Authorization: Bearer brk_) │
-│  veya POST /v1/messages     (x-api-key: brk_live_...)    │
-└────────────────────────────┬─────────────────────────────┘
-                             ▼
-┌──────────────────────────────────────────────────────────┐
-│            Burner Key Evrensel Proxy (:8000)             │
-│                                                          │
-│  1. stream: true mu?          ──▶ Evet: 400 Reddet       │
-│  2. Anahtar aktif/geçerli mi? ──▶ Hayır: 401 (REVOKED)   │
-│  3. Süre (TTL) dolmuş mu?     ──▶ Evet: 401 (EXPIRED)    │
-│  4. Model izinli listede mi?  ──▶ Hayır: 403 (DENIED)    │
-│  5. Bütçe dolmuş mu?          ──▶ Evet: 429 (BUDGET)     │
-│                                                          │
-│  🔐 Master Key kasadan çözülür + protokol çevrilir       │
-│  💰 Dönen token usage ile maliyet hesaplanır ve düşülür  │
-└────────────────────────────┬─────────────────────────────┘
-                             │
-         ┌───────────────────┼───────────────────┐
-         ▼                   ▼                   ▼
-   Mock AI (:8001)      OpenAI / Gemini     Anthropic Claude
-   (Ücretsiz Test)      Groq / DeepSeek     (/v1/messages)
-```
+> **Not:** `/v1/chat/completions` gerçek SSE streaming destekler. `/v1/messages` deneysel non-streaming uç noktasıdır (`stream: true` isteği `400 unsupported_stream` döner).
 
 ---
 
-## 📂 Klasör Yapısı ve 4 Kişilik Ekip Dağılımı
+## ⚡ 2 Dakikada Kurulum ve Çalıştırma
 
-Çakışma (merge conflict) yaşamamak için proje **`backend/`** ve **`frontend/`** olarak ikiye ayrılmıştır. **Altın kural: Herkes yalnızca kendi sorumlu olduğu dosyalarda değişiklik yapar.**
-
-```text
-Burner-Key/
-├── start.bat                 # Windows tek tıkla kurulum + başlatma dosyası
-├── backend/                  # Backend Ekibi: Muzaffer & Selçuk
-│   ├── main.py               # [Muzaffer] FastAPI giriş noktası, CORS, frontend yayını, /health
-│   ├── proxy.py              # [Muzaffer] Çift protokollü evrensel proxy (/v1/messages & /v1/chat/completions)
-│   ├── mock_upstream.py      # [Muzaffer] Ücretsiz çift protokollü Mock AI sunucusu (:8001)
-│   ├── keys.py               # [Selçuk]   SQLite DB, Fernet kasa, check_key/get_upstream_target/add_spend, /admin/*
-│   ├── pricing.py            # [Selçuk]   Çoklu sağlayıcı kataloğu, anahtar algılama, token fiyatlandırması
-│   ├── requirements.txt      # [Ortak]    Python paket bağımlılıkları
-│   └── .env.example          # [Ortak]    Ortam değişkeni şablonu
-├── frontend/                 # Frontend Ekibi: Kerim & Utku
-│   ├── index.html            # [Utku]     Ana HTML kabuğu ve Üst Menü (Ekran Modu Seçici)
-│   ├── simulator.js          # [Utku]     3. Parti BYOK Simülatörü + ihlal butonları
-│   ├── dashboard.js          # [Kerim]    Anahtar formu, harcama çubuğu, Kill Switch, log tablosu
-│   ├── styles.css            # [Kerim]    Koyu geliştirici teması ve özel stiller
-│   └── api.js                # [Ortak]    Backend API istemcisi
-├── .gitignore                # .env, *.key, *.db, .venv ve önbellekleri Git dışında tutar
-├── LICENSE
-└── README.md
-```
-
-### Kim Hangi Dosyadan Sorumlu?
-
-| Ekip Üyesi | Taraf | Dosyalar | Odaklanacağı İşler |
-| :--- | :--- | :--- | :--- |
-| **Muzaffer** | Backend | `backend/main.py`<br>`backend/proxy.py`<br>`backend/mock_upstream.py` | Çift protokollü proxy yönlendirmesi, çapraz çeviri, hata/timeout yönetimi |
-| **Selçuk** | Backend | `backend/keys.py`<br>`backend/pricing.py` | Fernet Master Key kasası, SQLite kuralları, `/admin/*` API'leri, çoklu model fiyatları |
-| **Kerim** | Frontend | `frontend/dashboard.js`<br>`frontend/styles.css` | Kontrol paneli arayüzü, harcama yüzdesi renkleri (`%80+` uyarısı), Kill Switch ve log tablosu |
-| **Utku** | Frontend | `frontend/simulator.js`<br>`frontend/index.html` | Yan ekrandaki 3. parti uygulama simülatörü, tek tıkla ihlal senaryoları, görünüm geçişleri |
-
----
-
-## 🚀 Kurulum ve Çalıştırma
-
-### Seçenek A — Windows Tek Tıkla Başlatma (Önerilen)
-
-Ana klasördeki **`start.bat`** dosyasına çift tıklayın:
-1. İlk çalıştırmada `backend/.venv` ve `backend/.env` yoksa otomatik oluşturur ve paketleri kurar.
-2. **Mock AI (:8001)** ve **Burner Key Proxy & UI (:8000)** pencerelerini ayrı ayrı açar.
-3. Tarayıcınızda otomatik olarak `http://127.0.0.1:8000` adresini açar.
-
-### Seçenek B — Manuel Kurulum ve Başlatma
-
-**1. Kurulum (tek seferlik):**
-```powershell
-# Windows (PowerShell):
-cd backend
-python -m venv .venv
-.\.venv\Scripts\pip install -r requirements.txt
-copy .env.example .env
-```
+### 1. Ortam Değişkenlerini Hazırlayın (Tüm Yöntemler İçin)
 
 ```bash
-# macOS / Linux:
-cd backend
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
 cp .env.example .env
 ```
 
-**2. Sunucuları Başlatın (2 Ayrı Terminal, `backend/` içinden):**
-```powershell
-# Terminal 1 — Mock AI Sunucusu (:8001):
-.\.venv\Scripts\python.exe mock_upstream.py
+Ardından tek komutla rastgele `BURNER_ADMIN_SECRET` ve geçerli bir `BURNER_ENCRYPTION_KEY` (Fernet) üretip `.env` dosyanıza yazın:
 
-# Terminal 2 — Burner Key Proxy & Arayüz (:8000):
-.\.venv\Scripts\python.exe main.py
+```bash
+python -c "import pathlib, secrets; from cryptography.fernet import Fernet; p = pathlib.Path('.env'); t = p.read_text(encoding='utf-8'); t = t.replace('change-me-to-a-long-random-secret', secrets.token_urlsafe(24)); t = t.replace('BURNER_ENCRYPTION_KEY=\n', f'BURNER_ENCRYPTION_KEY={Fernet.generate_key().decode()}\n'); p.write_text(t, encoding='utf-8'); print('Hazir! Admin secret (.env):', [l for l in t.splitlines() if l.startswith('BURNER_ADMIN_SECRET=')][0])"
 ```
 
-**3. Tarayıcıdan Açın:**
-- **Uygulama & Demo Ekranı:** `http://127.0.0.1:8000`
-- **API Dokümantasyonu (Swagger):** `http://127.0.0.1:8000/docs`
-
-> **💡 Frontend Ekibi (Kerim & Utku) İçin İpucu:**  
-> `frontend/` içindeki dosyaları düzenlediğinizde sunucuyu yeniden başlatmanız gerekmez; tarayıcıda `F5` yapmanız yeterlidir. İsterseniz `frontend/` içinde `python -m http.server 5173` da çalıştırabilirsiniz (`frontend/api.js` otomatik olarak `http://127.0.0.1:8000` backend'ine bağlanır).
+> **İpucu:** `BURNER_ADMIN_SECRET` ve `BURNER_ENCRYPTION_KEY` boş veya geçersizse uygulama **fail-fast** olarak başlamayı reddeder. `BURNER_CORS_ORIGINS` içinde `*` kullanımı güvenlik nedeniyle yasaktır.
 
 ---
 
-## 🔐 Master Key Kasası Nasıl Kullanılır?
+### Seçenek A — Docker Compose (Önerilen, Tek Komut)
 
-Sistem ilk açıldığında otomatik olarak ücretsiz bir **`Mock / Test Kasası`** oluşturur. Gerçek OpenAI, Claude, Gemini veya Groq anahtarı kullanmak için:
+SQLite veritabanı `burner_data` Docker volume'u ile `/data/burner_keys.db` konumunda kalıcı olarak saklanır:
 
-1. `POST /admin/master-keys` uç noktasına gerçek anahtarınızı gönderin (veya Swagger `http://127.0.0.1:8000/docs` üzerinden test edin):
-   ```json
-   {
-     "name": "OpenAI Prod",
-     "provider": "auto",
-     "api_key": "sk-proj-..."
-   }
-   ```
-   - `provider: "auto"` bırakıldığında sistem anahtar önekinden (`sk-ant-`, `AIza`, `gsk_`, `sk-or-`, `sk-`) sağlayıcıyı ve `base_url` adresini otomatik bulur.
-   - Anahtar **Fernet** ile şifrelenerek SQLite'a yazılır (`ENCRYPTION_KEY` boşsa yerelde gitignored `backend/.secret.key` otomatik oluşturulur).
-2. Yeni Burner Key üretirken (`POST /admin/keys`) bu Master Key'in `master_key_id` değerini bağlayın. (`master_key_id` verilmezse varsayılan Mock kasasına bağlanır.)
+```bash
+docker compose up -d --build
+```
+
+- **Arayüz & Proxy:** `http://127.0.0.1:8000`
+- **Sağlık Kontrolü:** `http://127.0.0.1:8000/health`
+- **Durdurma:** `docker compose down` (veriler volume'da korunur)
+- **Logları İzleme:** `docker compose logs -f burner-key`
 
 ---
 
-## 🤝 Ekip İçi Teknik Sözleşmeler
+### Seçenek B — Tek Tıkla Yerel Başlatma (Mock AI Dahil)
 
-### 1. Backend İçi Sözleşme (`backend/keys.py` ↔ `backend/proxy.py`)
+- **Windows:** `start.bat` dosyasına çift tıklayın.
+- **macOS:** `start.command` dosyasına çift tıklayın.
+- **Linux / macOS Terminal:** `./start.sh`
 
-- **`check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]`**: Anahtar geçerliyse `(key_id, None, None)`, değilse `(None, 401/403/429, mesaj)` döner ve olayı loglar (`allowed_models` içinde `"*"` tüm modellere izin verir).
-- **`get_upstream_target(key_id: int) -> dict[str, str]`**: Burner key'e bağlı Master Key'in şifresini çözüp `{provider, protocol, base_url, api_key}` döner.
-- **`add_spend(key_id: int, model: str, input_tokens: int, output_tokens: int) -> float`**: Maliyeti hesaplar, harcamayı ve logu günceller.
+Bu betikler `backend/.venv` kurulumunu yapar, kök `.env` yoksa otomatik oluşturur (`BURNER_ENABLE_MOCK_VAULT=true`), Mock AI (`:8001`) ve Burner Key Proxy (`:8000`) sunucularını başlatır.
 
-### 2. Frontend İçi Sözleşme (`frontend/dashboard.js` ↔ `frontend/simulator.js`)
+---
 
-- **`burner:select-key`** (`detail: { apiKey }`): Panelde yeni anahtar üretildiğinde `simulator.js` kutusunu otomatik doldurur.
-- **`burner:activity`**: Simülatör her istek attığında `dashboard.js` harcama çubuğunu ve logları anında yeniler.
+### Seçenek C — Manuel Python Kurulumu
 
-### 3. HTTP API Özeti
+```bash
+python -m venv backend/.venv
+# Windows: backend\.venv\Scripts\pip install -r backend/requirements.txt
+# macOS/Linux: backend/.venv/bin/pip install -r backend/requirements.txt
 
-| Method & Yol | Açıklama | Kodlar |
+# Terminal 1 (Opsiyonel Mock AI :8001):
+backend/.venv/bin/python backend/mock_upstream.py
+
+# Terminal 2 (Burner Key Proxy & UI :8000):
+backend/.venv/bin/python backend/main.py
+```
+
+---
+
+## 🔐 Admin Kimlik Doğrulama Akışı
+
+1. Tarayıcıda `http://127.0.0.1:8000` adresini açtığınızda **Admin Girişi** ekranı görünür.
+2. `.env` dosyanızdaki `BURNER_ADMIN_SECRET` değerini girin (`POST /admin/auth/login`).
+3. Sunucu `HttpOnly` + `SameSite=Lax` çerezi (`burner_admin_session`) ayarlar; frontend tüm `/admin/*` çağrılarını `credentials: "include"` ile yapar.
+4. Oturum açıldığında panel `GET /admin/auth/me` ucundan `{ authenticated, role, public_url }` bilgisini okuyarak kopyalanabilir endpoint adreslerini yapılandırır. (`/health` ucu unauthenticated olduğu için `public_url` sızdırmaz.)
+5. Herhangi bir `/admin/*` isteği `401` dönerse arayüz polling'i durdurur ve otomatik olarak giriş ekranına döner. Sağ üstteki çıkış ikonu `POST /admin/auth/logout` çağrısıyla oturumu sonlandırır.
+
+CLI veya otomasyon script'lerinde cookie yerine `Authorization: Bearer <BURNER_ADMIN_SECRET>` başlığını kullanabilirsiniz:
+
+```bash
+curl -H "Authorization: Bearer $BURNER_ADMIN_SECRET" http://127.0.0.1:8000/admin/keys
+```
+
+---
+
+## 🚀 Gerçek SSE Streaming & BYOK Kullanım Örnekleri
+
+### 1. OpenRouter Master Key Ekleme & Burner Key Üretme
+
+Panelden **Yeni Anahtar → Gerçek → OpenRouter** yolunu izleyebileceğiniz gibi doğrudan API ile de oluşturabilirsiniz:
+
+```bash
+# 1) OpenRouter Master Key'i şifreli kasaya ekleyin
+curl -X POST http://127.0.0.1:8000/admin/master-keys \
+  -H "Authorization: Bearer $BURNER_ADMIN_SECRET" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "OpenRouter Prod",
+    "provider": "openrouter",
+    "api_key": "sk-or-v1-GERCEK_ANAHTARINIZ"
+  }'
+
+# 2) $0.25 bütçeli, 60 dk ömürlü Burner Key üretin (dönen api_key yalnızca 1 kez gösterilir)
+curl -X POST http://127.0.0.1:8000/admin/keys \
+  -H "Authorization: Bearer $BURNER_ADMIN_SECRET" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Cursor Oturumum",
+    "master_key_id": 1,
+    "budget_limit_usd": 0.25,
+    "ttl_minutes": 60,
+    "allowed_models": ["openai/gpt-4o-mini", "anthropic/claude-3.5-sonnet"]
+  }'
+```
+
+### 2. `curl` ile Gerçek SSE Streaming İsteği
+
+```bash
+curl -N http://127.0.0.1:8000/v1/chat/completions \
+  -H "Authorization: Bearer brk_live_BURNER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "openai/gpt-4o-mini",
+    "stream": true,
+    "messages": [{"role": "user", "content": "Merhaba, tek cümlede kendini tanıt."}]
+  }'
+```
+
+### 3. OpenAI Python SDK / Cursor / Cline ile Kullanım
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:8000/v1",
+    api_key="brk_live_BURNER_KEY",
+)
+
+stream = client.chat.completions.create(
+    model="gpt-4o-mini",  # veya OpenRouter için "openai/gpt-4o-mini"
+    messages=[{"role": "user", "content": "Kodumu özetle."}],
+    stream=True,
+)
+
+for chunk in stream:
+    delta = chunk.choices[0].delta.content if chunk.choices else None
+    if delta:
+        print(delta, end="", flush=True)
+```
+
+---
+
+## 🚨 Standart Hata Formatı ve HTTP Durum Kodları
+
+Tüm API ve proxy hataları aynı sansürlenmiş JSON zarfını döner:
+
+```json
+{
+  "error": {
+    "code": "budget_exceeded",
+    "message": "Burner key budget limit exceeded."
+  }
+}
+```
+
+| HTTP | `error.code` | Anlamı |
 | :--- | :--- | :--- |
-| `GET /health` | Servis sağlık durumu ve `universal_proxy` bilgisi | `200` |
-| `GET /admin/providers` | Desteklenen sağlayıcılar, varsayılan URL'ler ve model listeleri | `200` |
-| `GET /admin/models` | Desteklenen modeller (`?provider=openai` ile filtrelenebilir) | `200` |
-| `POST /admin/master-keys` | Gerçek API anahtarını şifreli kasaya ekler (sağlayıcıyı otomatik tanır) | `201` |
-| `GET /admin/master-keys` | Kayıtlı Master Key'leri maskelenmiş önizlemeyle listeler | `200` |
-| `DELETE /admin/master-keys/{id}` | Bağlı burner key'i olmayan Master Key'i siler | `200`, `400`, `409` |
-| `POST /admin/keys` | Yeni Burner Key üretir (`master_key_id` opsiyonel, ham anahtar 1 kez döner) | `201`, `404`, `422` |
-| `GET /admin/keys` | Tüm Burner Key'leri canlı durumlarıyla listeler | `200` |
-| `POST /admin/keys/{id}/revoke` | **Kill Switch:** Anahtarı anında iptal eder | `200`, `404` |
-| `GET /admin/logs` | Son proxy istek loglarını döner (`?limit=50`) | `200` |
-| `POST /v1/messages` | Anthropic uyumlu proxy (`x-api-key` veya `Bearer brk_live_...`) | `200`, `400`, `401`, `403`, `429` |
-| `POST /v1/chat/completions` | OpenAI uyumlu proxy (`Authorization: Bearer brk_live_...`) | `200`, `400`, `401`, `403`, `429` |
+| `400` | `invalid_request_error` / `unsupported_stream` / `bad_request` | Geçersiz istek veya desteklenmeyen streaming uç noktası |
+| `401` | `authentication_error` | Eksik/geçersiz/yakılmış (`revoked`) veya süresi dolmuş (`expired`) anahtar |
+| `402` | `budget_exceeded` | Burner Key bütçe limiti aşıldı (SDK retry fırtınasını önlemek için `429` yerine `402`) |
+| `403` | `permission_error` / `forbidden` | Model bu anahtar için izinli değil veya CSRF origin reddedildi |
+| `404` | `model_not_found` / `not_found` | İstenen model veya kaynak bulunamadı |
+| `429` | `upstream_rate_limit` / `rate_limit_exceeded` | Upstream sağlayıcı hız limiti veya çok fazla başarısız admin login denemesi |
+| `502` | `upstream_unreachable` / `upstream_auth_error` / `upstream_error` | Upstream bağlantı, timeout, kimlik doğrulama veya sunucu hatası (loglanır, sır sızdırmaz) |
 
 ---
 
-## 🌿 Git Çalışma Kuralları
+## 📡 HTTP API Özeti
 
-Anlamlı bir parça bittiğinde yalnızca kendi dosyanızı ekleyip İngilizce Conventional Commit ile gönderin:
+| Method & Yol | Auth | Açıklama |
+| :--- | :--- | :--- |
+| `GET /health` | Public | Minimal sağlık kontrolü (`{"status": "ok", "version": "..."}`) |
+| `POST /admin/auth/login` | Public (Rate-Limited) | `BURNER_ADMIN_SECRET` ile oturum çerezi açar |
+| `POST /admin/auth/logout` | Admin | Oturum çerezini temizler |
+| `GET /admin/auth/me` | Admin | Oturumu doğrular ve `public_url` döndürür |
+| `GET /admin/providers` | Admin | Desteklenen sağlayıcılar ve varsayılan modeller |
+| `GET /admin/models` | Admin | Desteklenen model listesi (`?provider=...`) |
+| `POST /admin/master-keys` | Admin | Gerçek API anahtarını Fernet ile şifreleyip kasaya ekler |
+| `GET /admin/master-keys` | Admin | Kayıtlı Master Key'leri maskelenmiş listeler |
+| `DELETE /admin/master-keys/{id}` | Admin | Bağlı burner key'i olmayan Master Key'i siler |
+| `POST /admin/keys` | Admin | Yeni Burner Key üretir (`api_key` tek seferlik döner) |
+| `GET /admin/keys` | Admin | Tüm Burner Key'leri canlı durum ve harcamalarıyla listeler |
+| `POST /admin/keys/{id}/revoke` | Admin | **Kill Switch:** Anahtarı anında yakar |
+| `GET /admin/logs` | Admin | Başarılı istekler, `401/402/403` engellemeler ve upstream hata logları |
+| `GET /v1/models` | Burner Key | Anahtarın izinli model listesi |
+| `POST /v1/chat/completions` | Burner Key | OpenAI uyumlu proxy (gerçek SSE passthrough destekli) |
+| `POST /v1/messages` | Burner Key | Deneysel Anthropic uyumlu non-streaming proxy |
 
-```powershell
-git add <sadece-kendi-dosyaniz>
-git commit -m "feat(ui): add master key selector to dashboard"
-git pull --rebase origin main
-git push origin main
+---
+
+## 🧪 Test ve Lint
+
+```bash
+# Geliştirme bağımlılıklarını yükle
+pip install -r backend/requirements-dev.txt
+
+# Tüm testleri çalıştır (auth, config, SSE passthrough, 402 bütçe limiti, upstream error logging)
+pytest -v
+
+# Kod kalitesi kontrolü
+ruff check backend tests
 ```
 
-- **Güvenlik:** Gerçek API anahtarları **yalnızca** `backend/.env` veya yerel şifreli veritabanında (`*.db`, `*.key`) kalır; asla commit edilmez.
+---
+
+## 📂 Klasör Yapısı
+
+```text
+Burner-Key/
+├── backend/
+│   ├── main.py               # FastAPI giriş noktası, lifespan httpx havuzu, hata yakalayıcılar
+│   ├── config.py             # Fail-fast ortam doğrulaması (BURNER_*)
+│   ├── auth.py               # Admin cookie/Bearer auth, rate limiter, CSRF kontrolü
+│   ├── keys.py               # SQLite WAL, Fernet kasa, BEGIN IMMEDIATE rezervasyon, /admin/*
+│   ├── proxy.py              # /v1/chat/completions gerçek SSE passthrough, redaction, error logging
+│   ├── pricing.py            # Sağlayıcı kataloğu ve token maliyet hesaplayıcı
+│   ├── mock_upstream.py      # Ücretsiz gerçek SSE destekli yerel test sunucusu (:8001)
+│   ├── requirements.txt      # Çalışma zamanı bağımlılıkları
+│   └── requirements-dev.txt  # Test ve lint bağımlılıkları (pytest, ruff)
+├── frontend/
+│   ├── index.html            # Ana kabuk, Admin Login kapısı, topbar
+│   ├── api.js                # /admin/* credentials: "include" istemcisi + /v1/chat/completions
+│   ├── dashboard.js          # Login/Logout, KPI şeridi, drawer, Kill Switch, canlı loglar
+│   ├── simulator.js          # 3. parti BYOK simülatörü (401 Yanmış Anahtar & 402 Sonsuz Döngü)
+│   ├── layout.js             # Koyu/açık tema ve manyetik hizalı sütun ayırıcılar
+│   └── styles.css            # Modern minimalist koyu tema
+├── tests/
+│   ├── test_auth_and_config.py
+│   └── test_proxy_engine.py
+├── Dockerfile
+├── docker-compose.yml
+├── .dockerignore
+├── .env.example
+├── pyproject.toml
+├── start.bat / start.sh / start.command
+└── README.md
+```
 
 ---
 
-## 🎬 Jüri / Canlı Demo Akışı (2 Dakikalık Senaryo)
+## 🔒 Güvenlik Notu
 
-Sunumda üst bardaki **"Tümü"** görünümünü açık tutun (Sol: Kontrol Paneli, Sağ: 3. Parti AI Uygulaması / Simülatör):
-
-1. **Anahtar Üret:** Solda kotası `$0.005` olan bir Burner Key oluşturun (anahtarlar tüm modellere izinlidir). Anahtar otomatik olarak sağdaki simülatöre geçer.
-2. **Normal Kullanım (`200 OK`):** Sağdan bir soru sorun. Yanıt gelir, harcama göstergesi ve canlı loglar anında güncellenir.
-3. **Yanmış Anahtar (`401`):** Simülatördeki **"401 Yanmış anahtar"** butonuna basın. Geçici bir demo anahtar üretilir, anında yakılır ve onunla istek atılır; proxy isteği `401` ile reddeder (konsolda ve canlı logda görünür). Mevcut anahtarınız etkilenmez.
-4. **Sonsuz Döngü Koruması (`429`):** **"429 Sonsuz döngü"** butonuna basın. Uygulama art arda istek atmaya başlar; bütçe `$0.005`'e ulaştığı anda proxy trafiği keser (`429`).
-5. **Kill Switch (`401`):** Yeni aktif bir anahtarla sohbet ederken soldaki **BURN** butonuna basın ve **CONFIRM BURN?** ile onaylayın. Sonraki ilk istek anında `401` ile durdurulur.
+Gerçek API anahtarlarınızı, `.env` dosyasını, `*.key` ve `*.db` dosyalarını asla commit etmeyin (`.gitignore` içinde tanımlıdır).

@@ -102,7 +102,11 @@ def test_login_admin_logout_flow(tmp_path: Path) -> None:
 
         me_res = client.get("/admin/auth/me")
         assert me_res.status_code == 200
-        assert me_res.json() == {"authenticated": True, "role": "admin"}
+        assert me_res.json() == {
+            "authenticated": True,
+            "role": "admin",
+            "public_url": settings.public_url,
+        }
 
         keys_res = client.get("/admin/keys")
         assert keys_res.status_code == 200
@@ -113,6 +117,38 @@ def test_login_admin_logout_flow(tmp_path: Path) -> None:
 
         assert client.get("/admin/auth/me").status_code == 401
         assert client.get("/admin/keys").status_code == 401
+
+
+def test_admin_me_returns_custom_public_url_without_leaking_in_health(tmp_path: Path) -> None:
+    custom_url = "https://proxy.example.com"
+    settings = Settings(
+        admin_secret="super-secret-admin-passphrase",
+        encryption_key=Fernet.generate_key().decode("utf-8"),
+        db_path=tmp_path / "public_url.db",
+        host="127.0.0.1",
+        port=8000,
+        cors_origins=("https://proxy.example.com",),
+        public_url=custom_url,
+        enable_mock_vault=False,
+        mock_upstream_url="http://127.0.0.1:8001",
+        cookie_secure=False,
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        health_res = client.get("/health")
+        assert health_res.status_code == 200
+        assert "public_url" not in health_res.json()
+
+        me_res = client.get(
+            "/admin/auth/me",
+            headers={"Authorization": f"Bearer {settings.admin_secret}"},
+        )
+        assert me_res.status_code == 200
+        assert me_res.json() == {
+            "authenticated": True,
+            "role": "admin",
+            "public_url": custom_url,
+        }
 
 
 def test_bearer_auth_and_login_rate_limit(tmp_path: Path) -> None:

@@ -1,0 +1,18 @@
+services:
+  burner-key:
+    build: .
+    container_name: burner-key
+    ports:
+      - "${BURNER_PORT:-8000}:8000"
+    env_file:
+      - .env
+    environment:
+      BURNER_HOST: "0.0.0.0"
+      BURNER_PORT: "8000"
+      BURNER_DB_PATH: "/data/burner_keys.db"
+    volumes:
+      - burner_data:/data
+    restart: unless-stopped
+
+volumes:
+  burner_data:

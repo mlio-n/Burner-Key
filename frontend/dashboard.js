@@ -5,9 +5,11 @@
  */
 
 import {
+  adminLogin,
+  adminLogout,
   createKey,
   createMasterKey,
-  fetchHealth,
+  fetchAdminMe,
   fetchKeys,
   fetchLogs,
   fetchMasterKeys,
@@ -88,6 +90,7 @@ const state = {
   vaults: [],
   providers: [],
   publicUrl: "http://127.0.0.1:8000",
+  authenticated: false,
 };
 
 const rowSigs = new Map();
@@ -244,7 +247,7 @@ function renderShell(root) {
           <strong id="kpiRemainingBudget" class="kpi-val mono">$0.0000</strong>
         </article>
         <article class="kpi-card">
-          <span class="kpi-label">Engellenen İstek (401/429)</span>
+          <span class="kpi-label">Engellenen İstek (401/402)</span>
           <strong id="kpiBlockedRequests" class="kpi-val mono">0</strong>
         </article>
       </section>
@@ -300,7 +303,7 @@ function renderShell(root) {
               <div id="logFilter" class="seg seg-xs" role="group" aria-label="Log durum filtresi">
                 <button type="button" data-val="all" aria-pressed="true">Tümü</button>
                 <button type="button" data-val="2xx" aria-pressed="false">200</button>
-                <button type="button" data-val="4xx" aria-pressed="false">4xx</button>
+                <button type="button" data-val="4xx" aria-pressed="false">Hata</button>
               </div>
               <button
                 id="logPauseBtn"
@@ -748,7 +751,11 @@ function renderKpis() {
     0
   );
   const blockedCount = state.logs.filter(
-    (l) => l.status_code === 401 || l.status_code === 429
+    (l) =>
+      l.status_code === 401 ||
+      l.status_code === 402 ||
+      l.status_code === 403 ||
+      l.status_code === 429
   ).length;
 
   const activeEl = document.getElementById("kpiActiveKeys");
@@ -868,7 +875,7 @@ function renderLogs(logs = state.logs) {
     if ((Number(log.id) || 0) <= state.logClearedBeforeId) return false;
     const code = Number(log.status_code) || 0;
     if (state.logFilter === "2xx") return code >= 200 && code < 300;
-    if (state.logFilter === "4xx") return code >= 400 && code < 500;
+    if (state.logFilter === "4xx") return code >= 400;
     return true;
   });
 
@@ -1253,18 +1260,16 @@ export async function initDashboard() {
   }
 
   async function refresh() {
+    if (!state.authenticated) return;
     try {
-      const [keys, logs, health] = await Promise.all([
+      const [keys, logs] = await Promise.all([
         fetchKeys(),
         fetchLogs(50),
-        fetchHealth().catch(() => null),
       ]);
+      if (!state.authenticated) return;
       state.keys = keys;
       state.logs = logs;
       pruneRawKeys(keys);
-      if (health?.public_url) {
-        state.publicUrl = health.public_url;
-      }
       syncPublicUrlUI();
       renderKpis();
       renderKeys();
@@ -1272,6 +1277,7 @@ export async function initDashboard() {
         renderLogs(logs);
       }
     } catch (err) {
+      if (err?.status === 401) return;
       console.error("Dashboard refresh error:", err);
     }
   }
@@ -1528,9 +1534,148 @@ export async function initDashboard() {
   keysBody.closest(".panel-body").addEventListener("scroll", hideKeyPop, { passive: true });
   window.addEventListener("resize", hideKeyPop);
 
+  const authGate = document.getElementById("authGate");
+  const authForm = document.getElementById("authLoginForm");
+  const secretInput = document.getElementById("adminSecretInput");
+  const secretEyeBtn = document.getElementById("adminSecretEye");
+  const authErrorEl = document.getElementById("authError");
+  const authSubmitBtn = document.getElementById("authSubmitBtn");
+  const logoutBtn = document.getElementById("logoutBtn");
+
+  let refreshTimer = null;
+  let countdownTimer = null;
+
+  function stopPolling() {
+    if (refreshTimer !== null) {
+      clearInterval(refreshTimer);
+      refreshTimer = null;
+    }
+    if (countdownTimer !== null) {
+      clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
+  }
+
+  function startPolling() {
+    stopPolling();
+    refreshTimer = setInterval(refresh, 2000);
+    countdownTimer = setInterval(() => tickCountdowns(false), 1000);
+  }
+
+  function enterLoggedOutState(notice = "") {
+    const wasAuthed = state.authenticated;
+    state.authenticated = false;
+    stopPolling();
+    closeDrawer();
+    state.keys = [];
+    state.logs = [];
+    state.vaults = [];
+    state.logsSig = "";
+    renderKpis();
+    renderKeys();
+    renderLogs([]);
+    document.body.dataset.auth = "locked";
+    if (authGate) authGate.hidden = false;
+    if (logoutBtn) logoutBtn.hidden = true;
+    if (authErrorEl) {
+      if (notice) {
+        authErrorEl.textContent = notice;
+        authErrorEl.hidden = false;
+      } else {
+        authErrorEl.hidden = true;
+      }
+    }
+    if (secretInput && (wasAuthed || document.activeElement !== secretInput)) {
+      setTimeout(() => secretInput.focus(), 40);
+    }
+  }
+
+  async function enterAuthenticatedState(me) {
+    state.authenticated = true;
+    if (me?.public_url) {
+      state.publicUrl = me.public_url;
+    }
+    document.body.dataset.auth = "authenticated";
+    if (authGate) authGate.hidden = true;
+    if (logoutBtn) logoutBtn.hidden = false;
+    if (authErrorEl) authErrorEl.hidden = true;
+    syncPublicUrlUI();
+    await Promise.all([loadProviders(), loadVaults()]);
+    await refresh();
+    startPolling();
+    window.dispatchEvent(new CustomEvent("burner:authenticated"));
+    window.dispatchEvent(new Event("resize"));
+  }
+
+  secretEyeBtn?.addEventListener("click", () => {
+    if (!secretInput) return;
+    const show = secretInput.type === "password";
+    secretInput.type = show ? "text" : "password";
+    secretEyeBtn.innerHTML = show ? EYE_OFF_ICON : EYE_ICON;
+    secretEyeBtn.setAttribute("aria-pressed", String(show));
+    secretEyeBtn.setAttribute("aria-label", show ? "Anahtarı gizle" : "Anahtarı göster");
+  });
+
+  authForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const secret = (secretInput?.value || "").trim();
+    if (!secret) return;
+    if (authErrorEl) authErrorEl.hidden = true;
+    if (authSubmitBtn) {
+      authSubmitBtn.disabled = true;
+      authSubmitBtn.classList.add("is-busy");
+    }
+    try {
+      await adminLogin(secret);
+      if (secretInput) {
+        secretInput.value = "";
+        secretInput.type = "password";
+      }
+      if (secretEyeBtn) {
+        secretEyeBtn.innerHTML = EYE_ICON;
+        secretEyeBtn.setAttribute("aria-pressed", "false");
+        secretEyeBtn.setAttribute("aria-label", "Anahtarı göster");
+      }
+      const me = await fetchAdminMe();
+      await enterAuthenticatedState(me);
+    } catch (err) {
+      if (authErrorEl) {
+        if (err?.status === 401) {
+          authErrorEl.textContent = "Geçersiz admin anahtarı.";
+        } else if (err?.status === 429) {
+          authErrorEl.textContent = `Çok fazla başarısız deneme. ${err.retryAfter || 60} sn sonra tekrar deneyin.`;
+        } else {
+          authErrorEl.textContent = err?.message || "Giriş başarısız.";
+        }
+        authErrorEl.hidden = false;
+      }
+      secretInput?.select();
+    } finally {
+      if (authSubmitBtn) {
+        authSubmitBtn.disabled = false;
+        authSubmitBtn.classList.remove("is-busy");
+      }
+    }
+  });
+
+  logoutBtn?.addEventListener("click", async () => {
+    await adminLogout().catch(() => {});
+    enterLoggedOutState("Oturum kapatıldı.");
+  });
+
+  window.addEventListener("burner:unauthorized", () => {
+    if (state.authenticated) {
+      enterLoggedOutState("Oturumunuz sona erdi. Lütfen tekrar giriş yapın.");
+    } else if (document.body.dataset.auth !== "locked") {
+      enterLoggedOutState();
+    }
+  });
+
   syncPublicUrlUI();
-  await Promise.all([loadProviders(), loadVaults()]);
-  await refresh();
-  setInterval(refresh, 2000);
-  setInterval(() => tickCountdowns(false), 1000);
+  try {
+    const me = await fetchAdminMe();
+    await enterAuthenticatedState(me);
+  } catch {
+    enterLoggedOutState();
+  }
 }

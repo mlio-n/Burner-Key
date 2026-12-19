@@ -71,13 +71,13 @@ export async function initSimulator() {
         <div class="sim-controls">
           <div class="sim-grid">
             <div class="field">
-              <label class="label" for="simApiKey"><span lang="en">X-API-Key</span></label>
+              <label class="label" for="simApiKey"><span lang="en">Authorization: Bearer</span></label>
               <input id="simApiKey" class="input mono" type="text" spellcheck="false" placeholder="brk_live_…" />
             </div>
             <div class="field">
               <label class="label" for="simModel"><span>Model</span></label>
               <select id="simModel" class="select">
-                <option value="claude-3-5-haiku-20241022">claude-3-5-haiku</option>
+                <option value="gpt-4o-mini">gpt-4o-mini</option>
               </select>
             </div>
           </div>
@@ -88,7 +88,7 @@ export async function initSimulator() {
               class="input"
               type="text"
               aria-label="Mesaj"
-              value="Merhaba Claude, kodumu özetler misin?"
+              value="Merhaba, kodumu kısaca özetler misin?"
               placeholder="Mesaj gönder…"
             />
             <button id="simSendBtn" type="submit" class="btn-primary btn-send">
@@ -108,7 +108,7 @@ export async function initSimulator() {
               <span id="burnedKeyLabel">Yanmış Anahtar</span>
             </button>
             <button id="loopBugBtn" type="button" class="scen-btn">
-              <span class="scen-badge err mono">429</span>
+              <span class="scen-badge err mono">402</span>
               <span id="loopBtnLabel">${LOOP_LABEL}</span>
             </button>
           </div>
@@ -125,14 +125,23 @@ export async function initSimulator() {
     </section>
   `;
 
-  try {
-    const models = await fetchModels();
-    const select = document.getElementById("simModel");
-    select.innerHTML = models
-      .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(modelLabel(m))}</option>`)
-      .join("");
-  } catch {
-    // Keep fallback option
+  async function loadSimModels() {
+    try {
+      const models = await fetchModels();
+      const select = document.getElementById("simModel");
+      if (select && Array.isArray(models) && models.length) {
+        select.innerHTML = models
+          .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(modelLabel(m))}</option>`)
+          .join("");
+      }
+    } catch {
+      // Keep fallback option
+    }
+  }
+
+  window.addEventListener("burner:authenticated", loadSimModels);
+  if (document.body.dataset.auth === "authenticated") {
+    await loadSimModels();
   }
 
   const keyInput = document.getElementById("simApiKey");
@@ -217,14 +226,21 @@ export async function initSimulator() {
     try {
       const res = await sendMessage(key, targetModel, targetPrompt);
       if (res.ok) {
-        const text = res.data?.content?.[0]?.text || "Yanıt alındı.";
+        const text =
+          res.data?.choices?.[0]?.message?.content ||
+          res.data?.content?.[0]?.text ||
+          "Yanıt alındı.";
         const usage = res.data?.usage || {};
+        const tokens =
+          usage.total_tokens ||
+          (usage.prompt_tokens || 0) + (usage.completion_tokens || 0) ||
+          (usage.input_tokens || 0) + (usage.output_tokens || 0);
         pushEvent({
           ok: true,
           status: res.status,
           tag,
           model: targetModel,
-          tokens: (usage.input_tokens || 0) + (usage.output_tokens || 0),
+          tokens,
           text,
         });
       } else {
@@ -232,7 +248,7 @@ export async function initSimulator() {
         pushEvent({
           ok: false,
           status: res.status,
-          errType: err.type || "error",
+          errType: err.code || err.type || "api_error",
           tag,
           model: targetModel,
           text: err.message || "İstek engellendi.",
@@ -340,6 +356,8 @@ export async function initSimulator() {
       }
     }, 350);
   });
+
+  window.addEventListener("burner:unauthorized", stopLoop);
 
   document.getElementById("clearConsoleBtn").addEventListener("click", () => {
     events = [];

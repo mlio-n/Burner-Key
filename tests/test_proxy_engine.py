@@ -321,6 +321,13 @@ def test_sse_upstream_non_2xx_redacted_and_releases_reservation(
     assert leaked not in body and "127.0.0.1:8001" not in body
     assert _key_row(key_id)["request_count"] == 0
     assert _reservation_count() == 0
+    log = _latest_log()
+    assert log["burner_key_id"] == key_id
+    assert log["model"] == "gpt-4o-mini"
+    assert log["status_code"] == expected_status
+    assert f"HTTP {upstream_status}" in (log["error_message"] or "")
+    assert leaked not in (log["error_message"] or "")
+    assert "127.0.0.1:8001" not in (log["error_message"] or "")
 
 
 @pytest.mark.parametrize("exc_cls", [httpx.ConnectError, httpx.ReadTimeout])
@@ -350,6 +357,14 @@ def test_upstream_network_errors_return_502_redacted_and_release_reservation(
     assert json.loads(body)["error"]["code"] == "upstream_unreachable"
     assert "127.0.0.1:8001" not in body and "/internal" not in body
     assert _reservation_count() == 0
+    log = _latest_log()
+    assert log["model"] == "gpt-4o-mini"
+    assert log["status_code"] == 502
+    assert log["error_message"]
+    expected_phrase = "timed out" if exc_cls is httpx.ReadTimeout else "unreachable"
+    assert expected_phrase in log["error_message"].lower()
+    assert "127.0.0.1:8001" not in log["error_message"]
+    assert "/internal" not in log["error_message"]
 
 
 def test_sse_mid_stream_disconnect_records_fallback_spend_and_closes_upstream(
@@ -604,3 +619,182 @@ def test_anthropic_cache_tokens_and_stream_rejection(tmp_path: Path) -> None:
     assert log["output_tokens"] == 40
     assert log["cost_usd"] > 0
     assert _reservation_count() == 0
+
+
+@pytest.mark.parametrize(
+    ("upstream_status", "expected_status", "expected_code"),
+    [
+        (400, 400, "bad_request"),
+        (401, 502, "upstream_auth_error"),
+        (429, 429, "upstream_rate_limit"),
+        (500, 502, "upstream_error"),
+    ],
+)
+def test_non_streaming_upstream_errors_are_logged_and_redacted(
+    tmp_path: Path, upstream_status: int, expected_status: int, expected_code: str
+) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        created = _create_key(client, settings, name="err-log-key", allowed_models=["gpt-4o-mini"])
+        raw_key, key_id = created["api_key"], int(created["id"])
+
+    leaked = "sk-do-not-log-this-secret"
+    client_up = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                upstream_status,
+                json={"error": {"message": f"failed {leaked} http://10.0.0.5:9000/v1"}},
+            )
+        )
+    )
+    status, _, body = asyncio.run(
+        _run_asgi_request(
+            app,
+            client_up,
+            path="/v1/chat/completions",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            payload={
+                "model": "gpt-4o-mini",
+                "stream": False,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    )
+    assert status == expected_status
+    assert json.loads(body)["error"]["code"] == expected_code
+    assert leaked not in body and "10.0.0.5" not in body
+    assert _reservation_count() == 0
+    assert _key_row(key_id)["request_count"] == 0
+
+    log = _latest_log()
+    assert log["burner_key_id"] == key_id
+    assert log["burner_key_name"] == "err-log-key"
+    assert log["model"] == "gpt-4o-mini"
+    assert log["status_code"] == expected_status
+    assert f"HTTP {upstream_status}" in (log["error_message"] or "")
+    assert leaked not in (log["error_message"] or "")
+    assert "10.0.0.5" not in (log["error_message"] or "")
+
+
+def test_budget_exceeded_returns_402_and_logs_it(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/admin/keys",
+            headers={"Authorization": f"Bearer {settings.admin_secret}"},
+            json={
+                "name": "tiny-budget",
+                "budget_limit_usd": 0.001,
+                "ttl_minutes": 15,
+                "allowed_models": ["gpt-4o-mini"],
+            },
+        )
+        assert res.status_code == 201
+        created = res.json()
+        raw_key, key_id = created["api_key"], int(created["id"])
+
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE burner_keys SET spent_usd = 0.001 WHERE id = ?",
+                (key_id,),
+            )
+
+        over = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            json={
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "over budget"}],
+            },
+        )
+        assert over.status_code == 402
+        assert over.json()["error"]["code"] == "budget_exceeded"
+        assert _reservation_count() == 0
+
+        log = _latest_log()
+        assert log["burner_key_id"] == key_id
+        assert log["status_code"] == 402
+        assert "budget" in (log["error_message"] or "").lower()
+
+
+def test_inflight_reservation_overflow_returns_402(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/admin/keys",
+            headers={"Authorization": f"Bearer {settings.admin_secret}"},
+            json={
+                "name": "inflight-budget",
+                "budget_limit_usd": 0.01,
+                "ttl_minutes": 15,
+                "allowed_models": ["gpt-4o-mini"],
+            },
+        )
+        assert res.status_code == 201
+        created = res.json()
+        raw_key, key_id = created["api_key"], int(created["id"])
+
+        with get_db() as conn:
+            conn.execute(
+                "INSERT INTO reservations (burner_key_id, amount_usd, created_at) VALUES (?, ?, ?)",
+                (key_id, 0.0099, 9999999999.0),
+            )
+
+        over = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            json={
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "concurrent"}],
+            },
+        )
+        assert over.status_code == 402
+        assert over.json()["error"]["code"] == "budget_exceeded"
+        assert _latest_log()["status_code"] == 402
+
+
+def test_sse_mid_stream_error_before_content_logs_502_and_releases_reservation(
+    tmp_path: Path,
+) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        created = _create_key(client, settings, name="stream-fail", allowed_models=["gpt-4o-mini"])
+        raw_key, key_id = created["api_key"], int(created["id"])
+
+    class _FailingStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            raise httpx.ReadTimeout("stream stalled at http://internal.local:9999")
+            yield b""  # pragma: no cover
+
+        async def aclose(self) -> None:
+            return None
+
+    status, _, _ = asyncio.run(
+        _run_asgi_request(
+            app,
+            _mock_stream_client(_FailingStream()),
+            path="/v1/chat/completions",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            payload={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+    )
+    assert status == 200
+    assert _key_row(key_id)["request_count"] == 0
+    assert _reservation_count() == 0
+    log = _latest_log()
+    assert log["burner_key_id"] == key_id
+    assert log["status_code"] == 502
+    assert "timed out" in (log["error_message"] or "").lower()
+    assert "internal.local" not in (log["error_message"] or "")

@@ -210,6 +210,11 @@ def admin_logout(request: Request, response: Response) -> dict[str, bool]:
 
 
 @router.get("/me", dependencies=[Depends(require_admin)])
-def admin_me() -> dict[str, object]:
-    """Verify current admin session."""
-    return {"authenticated": True, "role": "admin"}
+def admin_me(request: Request) -> dict[str, object]:
+    """Verify current admin session and return safe admin UI config."""
+    settings = _get_request_settings(request)
+    return {
+        "authenticated": True,
+        "role": "admin",
+        "public_url": settings.public_url,
+    }

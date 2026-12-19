@@ -75,7 +75,7 @@ def get_db() -> Iterator[sqlite3.Connection]:
 
 
 def _now_utc() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(timezone.utc)  # noqa: UP017
 
 
 def _mask_key(raw_key: str) -> str:
@@ -180,7 +180,7 @@ def _compute_status(row: sqlite3.Row, now: datetime | None = None) -> str:
         return "revoked"
     expires_at = datetime.fromisoformat(row["expires_at"])
     if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
+        expires_at = expires_at.replace(tzinfo=timezone.utc)  # noqa: UP017
     if current >= expires_at:
         return "expired"
     if float(row["spent_usd"]) >= float(row["budget_limit_usd"]):
@@ -244,7 +244,7 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
 
     Returns:
         (key_id, None, None) if valid.
-        (None, status_code, error_message) if invalid (401/403/429).
+        (None, status_code, error_message) if invalid (401/402/403).
     """
     cleaned_key = (key or "").strip()
     if not cleaned_key:
@@ -269,7 +269,7 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
 
         expires_at = datetime.fromisoformat(row["expires_at"])
         if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
+            expires_at = expires_at.replace(tzinfo=timezone.utc)  # noqa: UP017
         if _now_utc() >= expires_at:
             msg = "Burner key has expired."
             _log_request(conn, row["id"], row["name"], model, 401, msg)
@@ -300,8 +300,8 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
         # have reserved the rest of it.
         if spent >= budget or (pending_count > 0 and spent + pending_usd + estimate > budget):
             msg = "Burner key budget limit exceeded."
-            _log_request(conn, row["id"], row["name"], model, 429, msg)
-            return None, 429, msg
+            _log_request(conn, row["id"], row["name"], model, 402, msg)
+            return None, 402, msg
 
         conn.execute(
             "INSERT INTO reservations (burner_key_id, amount_usd, created_at) VALUES (?, ?, ?)",
@@ -363,6 +363,29 @@ def release_reservation(key_id: int) -> None:
     """Free one pending reservation. Call it when an approved request fails upstream."""
     with get_db() as conn:
         _release_oldest_reservation(conn, key_id)
+
+
+def release_reservation_with_error(
+    key_id: int,
+    model: str | None,
+    status_code: int,
+    error_message: str,
+) -> None:
+    """Release one pending reservation and record an upstream/proxy error in request_logs."""
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT name FROM burner_keys WHERE id = ?", (key_id,)
+        ).fetchone()
+        key_name = row["name"] if row else None
+        _release_oldest_reservation(conn, key_id)
+        _log_request(
+            conn=conn,
+            burner_key_id=key_id,
+            burner_key_name=key_name,
+            model=model,
+            status_code=status_code,
+            error_message=error_message[:500],
+        )
 
 
 def add_spend(key_id: int, model: str, input_tokens: int, output_tokens: int) -> float:

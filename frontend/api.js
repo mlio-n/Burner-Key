@@ -13,20 +13,34 @@ export const API_BASE =
     : "http://127.0.0.1:8000";
 
 async function requestJson(path, options = {}) {
+  const { headers: optHeaders, credentials: optCredentials, ...restOptions } = options;
+  const credentials = path.startsWith("/admin")
+    ? "include"
+    : (optCredentials ?? "same-origin");
+
   const res = await fetch(`${API_BASE}${path}`, {
+    ...restOptions,
+    credentials,
     headers: {
       "Content-Type": "application/json",
-      ...(options.headers || {}),
+      ...(optHeaders || {}),
     },
-    ...options,
   });
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    const code = data?.error?.code || null;
     const msg = data?.error?.message || data?.detail || `HTTP ${res.status}`;
+    if (res.status === 401 && path.startsWith("/admin") && path !== "/admin/auth/login") {
+      window.dispatchEvent(
+        new CustomEvent("burner:unauthorized", { detail: { path, message: msg } })
+      );
+    }
     const err = new Error(msg);
     err.status = res.status;
+    err.code = code;
     err.payload = data;
+    err.retryAfter = res.headers.get("retry-after");
     throw err;
   }
   return data;
@@ -34,6 +48,23 @@ async function requestJson(path, options = {}) {
 
 export function fetchHealth() {
   return requestJson("/health");
+}
+
+export function fetchAdminMe() {
+  return requestJson("/admin/auth/me");
+}
+
+export function adminLogin(secret) {
+  return requestJson("/admin/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ secret }),
+  });
+}
+
+export function adminLogout() {
+  return requestJson("/admin/auth/logout", {
+    method: "POST",
+  });
 }
 
 export function fetchModels() {
@@ -77,16 +108,16 @@ export function fetchLogs(limit = 30) {
 }
 
 export async function sendMessage(apiKey, model, message, extraBody = {}) {
-  const res = await fetch(`${API_BASE}/v1/messages`, {
+  const res = await fetch(`${API_BASE}/v1/chat/completions`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
+      Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify({
       model,
       max_tokens: 256,
+      stream: false,
       messages: [{ role: "user", content: message }],
       ...extraBody,
     }),
