@@ -228,6 +228,7 @@ export async function initSimulator() {
   let savedKeys = [];
   let menuOpen = false;
   let activeIdx = -1;
+  let suppressNextFocusOpen = false;
 
   function getRemainingInfo(expiresAt) {
     if (!expiresAt) return { text: t("sim.noExpiry"), tone: "ok" };
@@ -335,6 +336,7 @@ export async function initSimulator() {
       }
     }
     closeMenu();
+    if (document.activeElement !== keyInput) suppressNextFocusOpen = true;
     keyInput.focus();
   }
 
@@ -380,7 +382,20 @@ export async function initSimulator() {
     e.preventDefault();
     e.stopPropagation();
     toggleMenu();
+    if (document.activeElement !== keyInput) suppressNextFocusOpen = true;
     keyInput.focus();
+  });
+
+  keyInput.addEventListener("focus", () => {
+    if (suppressNextFocusOpen) {
+      suppressNextFocusOpen = false;
+      return;
+    }
+    if (!menuOpen) openMenu();
+  });
+
+  keyInput.addEventListener("click", () => {
+    if (!menuOpen) openMenu();
   });
 
   keyInput.addEventListener("keydown", handleComboKeydown);
