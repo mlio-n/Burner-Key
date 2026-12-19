@@ -2,6 +2,8 @@
   <img src="docs/banner.svg" alt="Burner Key — Virtual Credit Cards for Your AI API Keys" width="100%" />
 </p>
 
+[![CI](https://github.com/mlio-n/Burner-Key/actions/workflows/ci.yml/badge.svg)](https://github.com/mlio-n/Burner-Key/actions/workflows/ci.yml)
+
 # 🔥 Burner Key — AI BYOK Reverse Proxy & Control Panel
 
 > **What does it do in one sentence?**  
