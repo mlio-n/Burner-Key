@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="220" height="44" viewBox="0 0 220 44" fill="none" role="img" aria-label="Burner Key">
+  <style>
+    .bk-word-primary { fill: #FAFAFA; }
+    .bk-word-accent { fill: #FF6B2B; }
+    @media (prefers-color-scheme: light) {
+      .bk-word-primary { fill: #0B0D12; }
+      .bk-word-accent { fill: #EA580C; }
+    }
+  </style>
+  <defs>
+    <linearGradient id="bkl-tile" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111318" />
+      <stop offset="100%" stop-color="#0B0D12" />
+    </linearGradient>
+    <linearGradient id="bkl-flame" x1="32" y1="9" x2="32" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF8A3D" />
+      <stop offset="48%" stop-color="#FF6B2B" />
+      <stop offset="100%" stop-color="#FF3B30" />
+    </linearGradient>
+    <linearGradient id="bkl-metal" x1="29" y1="34" x2="44" y2="53" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#D4D4D8" />
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(2 4) scale(0.5625)">
+    <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bkl-tile)" />
+    <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1.5" />
+    <path
+      d="M28.5 34H35.5V40H43.5C44.33 40 45 40.67 45 41.5V43.5C45 44.33 44.33 45 43.5 45H35.5V48H40.5C41.33 48 42 48.67 42 49.5V51C42 51.83 41.33 52.5 40.5 52.5H30.5C29.4 52.5 28.5 51.6 28.5 50.5V34Z"
+      fill="url(#bkl-metal)"
+    />
+    <path
+      fill-rule="evenodd"
+      clip-rule="evenodd"
+      d="M32 9.5C32 9.5 40.5 16.2 43.5 22.8C45.3 26.8 44.6 31.8 40.8 34.8C38.4 36.7 35.3 37.5 32 37.5C28.7 37.5 25.6 36.7 23.2 34.8C19.4 31.8 18.7 26.8 20.5 22.8C22 19.5 24.4 16.8 24.4 16.8C24.4 16.8 24.9 19.6 26.7 20.6C27.5 16.2 29.8 12.1 32 9.5ZM32 19.2C29.35 19.2 27.2 21.35 27.2 24C27.2 25.7 28.1 27.2 29.45 28.05V32.2H34.55V28.05C35.9 27.2 36.8 25.7 36.8 24C36.8 21.35 34.65 19.2 32 19.2Z"
+      fill="url(#bkl-flame)"
+    />
+  </g>
+
+  <text
+    x="50"
+    y="29"
+    font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+    font-size="22"
+    font-weight="700"
+    letter-spacing="-0.5"
+  >
+    <tspan class="bk-word-primary">Burner</tspan>
+    <tspan class="bk-word-accent" dx="4">Key</tspan>
+  </text>
+</svg>

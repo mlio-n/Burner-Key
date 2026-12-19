@@ -203,8 +203,13 @@ code {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--magenta);
-  filter: drop-shadow(0 0 8px var(--magenta-glow));
+  color: #ff6b2b;
+  filter: drop-shadow(0 0 10px rgba(255, 107, 43, 0.28));
+}
+
+.brand-icon {
+  display: block;
+  border-radius: 6px;
 }
 
 .brand h1 {

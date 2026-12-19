@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/banner.svg" alt="Burner Key — Virtual Credit Cards for Your AI API Keys" width="100%" />
+</p>
+
 # 🔥 Burner Key — AI BYOK Reverse Proxy & Kontrol Paneli
 
 > **Tek cümleyle ne yapar?**  
