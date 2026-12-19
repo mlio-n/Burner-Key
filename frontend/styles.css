@@ -547,9 +547,7 @@ body[data-view="split"] #workspace {
   font-size: 12px;
   font-weight: 500;
   color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.25;
 }
 
 .kpi-val {
@@ -726,11 +724,24 @@ body.is-resizing {
   animation: none;
 }
 
+.btn-new-key-panel {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+
 .empty-box {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 12px;
+  padding: 20px 12px;
+}
+
+.empty-cta {
+  height: 36px;
+  padding: 0 16px;
 }
 
 .empty-msg {
@@ -1808,6 +1819,37 @@ tr.is-dead .k-name-text {
   }
 }
 
+.sim-saved-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sim-saved-row .select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sim-new-btn {
+  flex: none;
+  height: 34px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.scen-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.scen-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-subtle);
+}
+
 .scen {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1818,16 +1860,41 @@ tr.is-dead .k-name-text {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 34px;
-  padding: 0 10px;
+  min-height: 44px;
+  padding: 6px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--surface-2);
   font-size: 12px;
   font-weight: 500;
   text-align: left;
-  white-space: nowrap;
   transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.scen-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.scen-label {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.scen-sub {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--text-subtle);
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .scen-btn:hover:not(:disabled) {

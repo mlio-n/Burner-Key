@@ -81,6 +81,26 @@ export async function initSimulator() {
       <div class="sim-body">
         <div class="sim-controls">
           <div class="field">
+            <label class="label" for="simSavedKeys"><span data-i18n="sim.savedKeysLabel">${escapeHtml(t("sim.savedKeysLabel"))}</span></label>
+            <div class="sim-saved-row">
+              <select id="simSavedKeys" class="select mono">
+                <option value="">${escapeHtml(t("sim.savedKeysEmpty"))}</option>
+              </select>
+              <button
+                id="simNewKeyBtn"
+                type="button"
+                class="btn-new-key sim-new-btn"
+                data-i18n-title="sim.newKeyTitle"
+                title="${escapeHtml(t("sim.newKeyTitle"))}"
+              >
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                  <path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+                </svg>
+                <span data-i18n="sim.newKeyShort">${escapeHtml(t("sim.newKeyShort"))}</span>
+              </button>
+            </div>
+          </div>
+          <div class="field">
             <label class="label" for="simApiKey"><span data-i18n="sim.apiKeyLabel">${escapeHtml(t("sim.apiKeyLabel"))}</span></label>
             <input id="simApiKey" class="input mono" type="text" spellcheck="false" placeholder="brk_live_…" />
           </div>
@@ -125,21 +145,36 @@ export async function initSimulator() {
             </button>
           </form>
 
-          <div class="scen">
-            <button
-              id="burnedKeyBtn"
-              type="button"
-              class="scen-btn"
-              data-i18n-title="sim.burnedTitle"
-              title="${escapeHtml(t("sim.burnedTitle"))}"
-            >
-              <span class="scen-badge err mono">401</span>
-              <span id="burnedKeyLabel" data-i18n="sim.burnedBtn">${escapeHtml(t("sim.burnedBtn"))}</span>
-            </button>
-            <button id="loopBugBtn" type="button" class="scen-btn">
-              <span class="scen-badge err mono">402</span>
-              <span id="loopBtnLabel" data-i18n="sim.loopBtn">${escapeHtml(t("sim.loopBtn"))}</span>
-            </button>
+          <div class="scen-group">
+            <div class="scen-title" data-i18n="sim.secTestsTitle">${escapeHtml(t("sim.secTestsTitle"))}</div>
+            <div class="scen">
+              <button
+                id="burnedKeyBtn"
+                type="button"
+                class="scen-btn"
+                data-i18n-title="sim.burnedTitle"
+                title="${escapeHtml(t("sim.burnedTitle"))}"
+              >
+                <span class="scen-badge err mono">401</span>
+                <span class="scen-copy">
+                  <span id="burnedKeyLabel" class="scen-label" data-i18n="sim.burnedBtn">${escapeHtml(t("sim.burnedBtn"))}</span>
+                  <span class="scen-sub" data-i18n="sim.burnedSub">${escapeHtml(t("sim.burnedSub"))}</span>
+                </span>
+              </button>
+              <button
+                id="loopBugBtn"
+                type="button"
+                class="scen-btn"
+                data-i18n-title="sim.loopTitle"
+                title="${escapeHtml(t("sim.loopTitle"))}"
+              >
+                <span class="scen-badge err mono">402</span>
+                <span class="scen-copy">
+                  <span id="loopBtnLabel" class="scen-label" data-i18n="sim.loopBtn">${escapeHtml(t("sim.loopBtn"))}</span>
+                  <span class="scen-sub" data-i18n="sim.loopSub">${escapeHtml(t("sim.loopSub"))}</span>
+                </span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -156,6 +191,8 @@ export async function initSimulator() {
   applyStaticI18n(root);
 
   const CUSTOM_MODEL_VALUE = "__custom__";
+  const savedKeysSelect = document.getElementById("simSavedKeys");
+  const simNewKeyBtn = document.getElementById("simNewKeyBtn");
   const keyInput = document.getElementById("simApiKey");
   const providerSelect = document.getElementById("simProvider");
   const modelSelect = document.getElementById("simModel");
@@ -167,6 +204,75 @@ export async function initSimulator() {
   const sendBtn = document.getElementById("simSendBtn");
   const sendLabel = sendBtn?.querySelector("span[data-i18n]");
   let isSending = false;
+  let savedKeys = [];
+
+  function formatShortRemaining(expiresAt) {
+    if (!expiresAt) return t("sim.noExpiry");
+    const ms = new Date(expiresAt).getTime() - Date.now();
+    if (Number.isNaN(ms)) return t("sim.noExpiry");
+    const mins = Math.floor(ms / 60_000);
+    if (mins < 1) return t("sim.timeLeft", { time: `<1${t("keys.unitMin")}` });
+    if (mins < 60) return t("sim.timeLeft", { time: `${mins}${t("keys.unitMin")}` });
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return t("sim.timeLeft", { time: `${hours}${t("keys.unitHour")}` });
+    const days = Math.floor(hours / 24);
+    return t("sim.timeLeft", { time: `${days}${t("keys.unitDay")}` });
+  }
+
+  function renderSavedKeysOptions() {
+    if (!savedKeysSelect) return;
+    if (!savedKeys.length) {
+      savedKeysSelect.innerHTML = `<option value="">${escapeHtml(t("sim.savedKeysEmpty"))}</option>`;
+      savedKeysSelect.disabled = true;
+      return;
+    }
+    savedKeysSelect.disabled = false;
+    const currentKey = keyInput.value.trim();
+    const opts = savedKeys
+      .map((k) => {
+        const idTag = `#${String(k.id).padStart(3, "0")}`;
+        const label = `${idTag} ${k.name} · ${formatShortRemaining(k.expires_at)}`;
+        return `<option value="${escapeHtml(k.apiKey)}">${escapeHtml(label)}</option>`;
+      })
+      .join("");
+    savedKeysSelect.innerHTML = `<option value="">${escapeHtml(t("sim.savedKeysPick"))}</option>${opts}`;
+    savedKeysSelect.value = savedKeys.some((k) => k.apiKey === currentKey) ? currentKey : "";
+  }
+
+  simNewKeyBtn?.addEventListener("click", () => {
+    window.dispatchEvent(new CustomEvent("burner:open-drawer"));
+  });
+
+  savedKeysSelect?.addEventListener("change", () => {
+    const chosenKey = savedKeysSelect.value;
+    if (!chosenKey) return;
+    const match = savedKeys.find((k) => k.apiKey === chosenKey);
+    keyInput.value = chosenKey;
+    announceSimKey();
+    keyInput.classList.remove("flash");
+    void keyInput.offsetWidth;
+    keyInput.classList.add("flash");
+    if (match?.provider) {
+      if (providers.some((p) => p.id === match.provider)) {
+        providerSelect.value = match.provider;
+        renderModelOptions(match.provider, false);
+      } else {
+        pendingProvider = match.provider;
+      }
+    }
+  });
+
+  window.addEventListener("burner:saved-keys", (e) => {
+    savedKeys = Array.isArray(e.detail?.keys) ? e.detail.keys : [];
+    renderSavedKeysOptions();
+  });
+
+  setInterval(() => {
+    if (savedKeys.length) renderSavedKeysOptions();
+  }, 30_000);
+
+  renderSavedKeysOptions();
+  window.dispatchEvent(new CustomEvent("burner:request-saved-keys"));
 
   function setSendingState(sending) {
     isSending = sending;
@@ -255,7 +361,10 @@ export async function initSimulator() {
     syncCustomModelInput(true);
   });
 
-  window.addEventListener("burner:authenticated", loadSimModels);
+  window.addEventListener("burner:authenticated", () => {
+    loadSimModels();
+    window.dispatchEvent(new CustomEvent("burner:request-saved-keys"));
+  });
   if (document.body.dataset.auth === "authenticated") {
     await loadSimModels();
   }
@@ -265,10 +374,15 @@ export async function initSimulator() {
   let loopCount = 0;
 
   // Tell the dashboard what's in X-API-Key so its Test buttons know which key is loaded.
-  const announceSimKey = () =>
+  const announceSimKey = () => {
+    const val = keyInput.value.trim();
+    if (savedKeysSelect && savedKeys.length) {
+      savedKeysSelect.value = savedKeys.some((k) => k.apiKey === val) ? val : "";
+    }
     window.dispatchEvent(
-      new CustomEvent("burner:sim-key", { detail: { apiKey: keyInput.value.trim() } })
+      new CustomEvent("burner:sim-key", { detail: { apiKey: val } })
     );
+  };
   keyInput.addEventListener("input", announceSimKey);
 
   window.addEventListener("burner:select-key", (e) => {
@@ -587,6 +701,7 @@ export async function initSimulator() {
     if (sendLabel) {
       sendLabel.textContent = isSending ? t("sim.sending") : t("sim.send");
     }
+    renderSavedKeysOptions();
     renderConsole();
   });
 

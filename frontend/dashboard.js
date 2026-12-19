@@ -202,18 +202,48 @@ function rawKeyFor(k) {
   return raw && maskKey(raw) === k.key_preview ? raw : null;
 }
 
-// Drop stored keys whose row is gone or no longer matches (keeps storage from growing forever).
+// Drop stored keys that are gone, mismatched, revoked, or expired (keeps quota-hit keys for top-up).
 function pruneRawKeys(keys) {
   const byId = new Map(keys.map((k) => [k.id, k]));
   let changed = false;
   for (const [id, raw] of state.rawKeys) {
     const row = byId.get(id);
-    if (!row || maskKey(raw) !== row.key_preview) {
+    if (
+      !row ||
+      maskKey(raw) !== row.key_preview ||
+      row.is_revoked ||
+      row.status === "expired"
+    ) {
       state.rawKeys.delete(id);
       changed = true;
     }
   }
   if (changed) saveRawKeys();
+}
+
+function emitSavedKeys() {
+  const list = state.keys
+    .filter((k) => k.status === "active")
+    .map((k) => {
+      const apiKey = rawKeyFor(k);
+      if (!apiKey) return null;
+      return {
+        id: k.id,
+        name: k.name,
+        apiKey,
+        provider: k.provider || "mock",
+        expires_at: k.expires_at || null,
+      };
+    })
+    .filter(Boolean);
+  window.dispatchEvent(new CustomEvent("burner:saved-keys", { detail: { keys: list } }));
+}
+
+function formatUsd4(val) {
+  const n = Number(val) || 0;
+  if (n <= 0) return "$0.0000";
+  if (n < 0.0001) return "<$0.0001";
+  return `$${n.toFixed(4)}`;
 }
 
 function formatTime(iso) {
@@ -289,15 +319,15 @@ function renderShell(root) {
           <strong id="kpiActiveKeys" class="kpi-val mono">0</strong>
         </article>
         <article class="kpi-card">
-          <span class="kpi-label" data-i18n="kpi.totalSpent">Toplam Harcama ($)</span>
+          <span class="kpi-label" data-i18n="kpi.totalSpent">Harcama ($)</span>
           <strong id="kpiTotalSpent" class="kpi-val mono">$0.0000</strong>
         </article>
         <article class="kpi-card">
           <span class="kpi-label" data-i18n="kpi.remainingBudget">Kalan Bütçe ($)</span>
           <strong id="kpiRemainingBudget" class="kpi-val mono">$0.0000</strong>
         </article>
-        <article class="kpi-card">
-          <span class="kpi-label" data-i18n="kpi.blocked">Engellenen İstek (401/402)</span>
+        <article class="kpi-card" data-i18n-title="kpi.blockedTitle" title="401 / 402 / 403 / 429">
+          <span class="kpi-label" data-i18n="kpi.blocked">Engellenen İstek</span>
           <strong id="kpiBlockedRequests" class="kpi-val mono">0</strong>
         </article>
       </section>
@@ -330,6 +360,12 @@ function renderShell(root) {
                 <button type="button" data-val="active" aria-pressed="true"><span data-i18n="keys.filterActive">Aktif</span> <span class="seg-count" id="countActive">0</span></button>
                 <button type="button" data-val="all" aria-pressed="false"><span data-i18n="keys.filterAll">Tümü</span> <span class="seg-count" id="countAll">0</span></button>
               </div>
+              <button id="openKeyDrawerBtn" class="btn-new-key btn-new-key-panel" type="button">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                  <path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                </svg>
+                <span data-i18n="nav.newKey">New Key</span>
+              </button>
             </div>
           </header>
           <div class="panel-body">
@@ -907,7 +943,7 @@ function rowHtml(k) {
     </td>
     <td class="nowrap">
       <div class="meter ${pct >= 80 ? "hot" : ""}" title="${pct.toFixed(1)}%">${cells}</div>
-      <div class="sub mono">$${spent.toFixed(4)} / $${budget.toFixed(4)}</div>
+      <div class="sub mono">${formatUsd4(spent)} / ${formatUsd4(budget)}</div>
       <div class="sub num">${Math.round(pct)}% · ${escapeHtml(reqLabel)}</div>
     </td>
     <td class="nowrap"${expiryTitle ? ` title="${escapeHtml(expiryTitle)}"` : ""}>${statusCell(k)}</td>
@@ -1029,8 +1065,8 @@ function renderKpis() {
   const blockedEl = document.getElementById("kpiBlockedRequests");
 
   if (activeEl) activeEl.textContent = String(activeKeys.length);
-  if (spentEl) spentEl.textContent = `$${totalSpent.toFixed(4)}`;
-  if (remEl) remEl.textContent = `$${remainingBudget.toFixed(4)}`;
+  if (spentEl) spentEl.textContent = formatUsd4(totalSpent);
+  if (remEl) remEl.textContent = formatUsd4(remainingBudget);
   if (blockedEl) blockedEl.textContent = String(blockedCount);
 }
 
@@ -1060,12 +1096,12 @@ function renderProjects() {
       (p) => `
       <div class="proj-chip" title="${escapeHtml(
         t("proj.chipTitle", {
-          budget: Number(p.total_budget_usd || 0).toFixed(4),
+          budget: formatUsd4(p.total_budget_usd),
           count: p.key_count,
         })
       )}">
         <span class="proj-tag mono">#${escapeHtml(p.project_tag)}</span>
-        <strong class="mono">$${Number(p.total_spent_usd || 0).toFixed(4)}</strong>
+        <strong class="mono">${formatUsd4(p.total_spent_usd)}</strong>
         <span class="proj-meta">${escapeHtml(
           t("proj.meta", {
             reqs: Number(p.request_count) || 0,
@@ -1107,9 +1143,24 @@ function renderKeys() {
     rowSigs.clear();
     tbody.innerHTML = `<tr class="empty"><td colspan="4">${
       state.keys.length
-        ? `${escapeHtml(t("keys.emptyNoActive"))}<button type="button" class="link-btn" data-goto-all>${escapeHtml(t("keys.gotoAll"))}</button>`
+        ? `<div class="empty-box">
+             <p class="empty-msg">${escapeHtml(t("keys.emptyNoActiveDesc"))}</p>
+             <button type="button" class="btn-primary empty-cta" data-open-drawer>
+               <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                 <path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+               </svg>
+               <span>${escapeHtml(t("nav.newKey"))}</span>
+             </button>
+             <button type="button" class="link-btn" data-goto-all>${escapeHtml(t("keys.gotoAll"))}</button>
+           </div>`
         : `<div class="empty-box">
-             <p class="empty-msg">${escapeHtml(t("keys.emptyMsgPrefix"))}<button type="button" class="link-btn" data-open-drawer>${escapeHtml(t("keys.emptyOpenDrawer"))}</button>${escapeHtml(t("keys.emptyMsgSuffix"))}</p>
+             <p class="empty-msg">${escapeHtml(t("keys.emptyNoneDesc"))}</p>
+             <button type="button" class="btn-primary empty-cta" data-open-drawer>
+               <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                 <path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+               </svg>
+               <span>${escapeHtml(t("nav.newKey"))}</span>
+             </button>
              <div class="empty-templates">
                <button type="button" class="tpl-btn" data-template="quick">${escapeHtml(t("keys.tplQuick"))} · <span class="mono">${escapeHtml(t("keys.tplQuickMeta"))}</span></button>
                <button type="button" class="tpl-btn" data-template="cursor">${escapeHtml(t("keys.tplCursor"))} · <span class="mono">${escapeHtml(t("keys.tplCursorMeta"))}</span></button>
@@ -1357,6 +1408,8 @@ export async function initDashboard() {
   openDrawerBtn?.addEventListener("click", openDrawer);
   closeDrawerBtn?.addEventListener("click", closeDrawer);
   backdrop?.addEventListener("click", closeDrawer);
+  window.addEventListener("burner:open-drawer", openDrawer);
+  window.addEventListener("burner:request-saved-keys", emitSavedKeys);
 
   bindSeg("ttlSeg", (v) => {
     if (v === "custom") {
@@ -1936,6 +1989,7 @@ Model    : ${sampleModel}
       state.logs = logs;
       state.projectAnalytics = Array.isArray(projects) ? projects : [];
       pruneRawKeys(keys);
+      emitSavedKeys();
       syncPublicUrlUI();
       renderKpis();
       renderProjects();
@@ -2110,8 +2164,8 @@ Model    : ${sampleModel}
   function openEditModal(k) {
     if (!editModal || !k || k.is_revoked) return;
     state.editingKeyId = k.id;
-    document.getElementById("editStatSpent").textContent = `$${Number(k.spent_usd || 0).toFixed(4)}`;
-    document.getElementById("editStatBudget").textContent = `$${Number(k.budget_limit_usd || 0).toFixed(4)}`;
+    document.getElementById("editStatSpent").textContent = formatUsd4(k.spent_usd);
+    document.getElementById("editStatBudget").textContent = formatUsd4(k.budget_limit_usd);
     document.getElementById("editStatRequests").textContent = k.max_requests
       ? `${Number(k.request_count || 0)} / ${Number(k.max_requests)}`
       : String(Number(k.request_count || 0));
@@ -2489,6 +2543,7 @@ Model    : ${sampleModel}
     setVaultActionError("");
     state.projectAnalytics = [];
     state.logsSig = "";
+    emitSavedKeys();
     renderKpis();
     renderProjects();
     renderKeys();
