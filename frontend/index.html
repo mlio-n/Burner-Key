@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="tr">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Burner Key — Kontrol Paneli</title>
+  <title>Burner Key — Control Panel</title>
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="apple-touch-icon" href="./assets/icon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -32,18 +32,20 @@
         <h1>Burner Key</h1>
       </div>
 
-      <nav class="topbar-nav" aria-label="Görünüm">
-        <div class="seg nav-tabs" role="group" aria-label="Sekmeler">
-          <button data-view-mode="dashboard" type="button" aria-pressed="true">Panel</button>
-          <button data-view-mode="simulator" type="button" aria-pressed="false">Simülatör</button>
+      <nav class="topbar-nav" aria-label="View">
+        <div class="seg nav-tabs" role="group" aria-label="Tabs">
+          <button data-view-mode="dashboard" type="button" aria-pressed="true" data-i18n="nav.dashboard">Dashboard</button>
+          <button data-view-mode="simulator" type="button" aria-pressed="false" data-i18n="nav.simulator">Simulator</button>
         </div>
         <button
           data-view-mode="split"
           type="button"
           class="icon-btn"
           aria-pressed="false"
-          title="Bölünmüş Ekran"
-          aria-label="Bölünmüş Ekran"
+          title="Split View"
+          aria-label="Split View"
+          data-i18n-title="nav.split"
+          data-i18n-aria="nav.split"
         >
           <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
             <rect x="1.75" y="2.5" width="12.5" height="11" rx="2.2" stroke="currentColor" stroke-width="1.35"/>
@@ -60,7 +62,7 @@
           class="icon-btn status-btn"
           type="button"
           title="http://127.0.0.1:8000"
-          aria-label="Proxy adresi: http://127.0.0.1:8000 (kopyalamak için tıkla)"
+          aria-label="Proxy address: http://127.0.0.1:8000 (click to copy)"
         >
           <span id="tunnelDot" class="status-dot" aria-hidden="true"></span>
         </button>
@@ -69,7 +71,7 @@
           id="quickEndpointBtn"
           class="endpoint-pill"
           type="button"
-          title="http://127.0.0.1:8000/v1 adresini kopyala"
+          title="Copy http://127.0.0.1:8000/v1"
         >
           <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
             <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" stroke="currentColor" stroke-width="1.35"/>
@@ -82,16 +84,26 @@
           id="themeToggleBtn"
           class="icon-btn"
           type="button"
-          title="Tema Değiştir"
-          aria-label="Tema Değiştir"
+          title="Toggle Theme"
+          aria-label="Toggle Theme"
         ></button>
+
+        <button
+          id="langToggleBtn"
+          class="icon-btn lang-btn mono"
+          type="button"
+          title="Türkçe'ye geç"
+          aria-label="Türkçe'ye geç"
+        >EN</button>
 
         <button
           id="logoutBtn"
           class="icon-btn"
           type="button"
-          title="Çıkış Yap"
-          aria-label="Çıkış Yap"
+          title="Log out"
+          aria-label="Log out"
+          data-i18n-title="nav.logout"
+          data-i18n-aria="nav.logout"
           hidden
         >
           <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
@@ -104,7 +116,7 @@
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
             <path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
           </svg>
-          <span>Yeni Anahtar</span>
+          <span data-i18n="nav.newKey">New Key</span>
         </button>
       </div>
     </div>
@@ -123,7 +135,7 @@
       role="separator"
       tabindex="0"
       aria-orientation="vertical"
-      aria-label="Panel ile Simülatör arasındaki genişlik"
+      aria-label="Width between Dashboard and Simulator"
       aria-valuemin="30"
       aria-valuemax="70"
       hidden
@@ -137,13 +149,13 @@
           <img src="./assets/icon.svg" width="32" height="32" alt="" class="brand-icon" />
         </span>
         <div>
-          <h2 id="authTitle">Admin Girişi</h2>
-          <p class="auth-sub">Kontrol paneline erişmek için <code class="mono">BURNER_ADMIN_SECRET</code> değerini girin.</p>
+          <h2 id="authTitle" data-i18n="auth.title">Admin Sign In</h2>
+          <p class="auth-sub"><span data-i18n="auth.subPrefix">Enter your </span><code class="mono">BURNER_ADMIN_SECRET</code><span data-i18n="auth.subSuffix"> to access the control panel.</span></p>
         </div>
       </header>
       <form id="authLoginForm" class="auth-form" autocomplete="off">
         <div class="field">
-          <label class="label" for="adminSecretInput">Admin Gizli Anahtarı</label>
+          <label class="label" for="adminSecretInput" data-i18n="auth.secretLabel">Admin Secret Key</label>
           <div class="secret-row">
             <input
               id="adminSecretInput"
@@ -157,7 +169,7 @@
               id="adminSecretEye"
               class="eye"
               type="button"
-              aria-label="Anahtarı göster"
+              aria-label="Show key"
               aria-pressed="false"
             >
               <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
@@ -169,7 +181,7 @@
         </div>
         <p id="authError" class="form-error" hidden></p>
         <button id="authSubmitBtn" type="submit" class="btn-primary btn-block">
-          <span>Giriş Yap</span>
+          <span data-i18n="auth.loginBtn">Sign In</span>
           <span aria-hidden="true">↵</span>
         </button>
       </form>

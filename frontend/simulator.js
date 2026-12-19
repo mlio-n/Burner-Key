@@ -4,9 +4,13 @@
  */
 
 import { createKey, fetchModels, revokeKey, sendMessage } from "./api.js";
+import { applyStaticI18n, t } from "./i18n.js";
 
 const VIEW_STORAGE_KEY = "burner:view";
-const LOOP_LABEL = "Sonsuz Döngü";
+const DEFAULT_PROMPTS = new Set([
+  "Merhaba, kodumu kısaca özetler misin?",
+  "Hello, can you briefly summarize my code?",
+]);
 
 function escapeHtml(str) {
   return String(str ?? "")
@@ -62,8 +66,8 @@ export async function initSimulator() {
     <section class="panel sim">
       <header class="panel-head">
         <div class="panel-title-group">
-          <h2>Simülatör</h2>
-          <span class="panel-subtitle">3. Parti Uygulama</span>
+          <h2 data-i18n="sim.title">Simülatör</h2>
+          <span class="panel-subtitle" data-i18n="sim.sub">3. Parti Uygulama</span>
         </div>
       </header>
 
@@ -87,12 +91,14 @@ export async function initSimulator() {
               id="simPromptInput"
               class="input"
               type="text"
-              aria-label="Mesaj"
-              value="Merhaba, kodumu kısaca özetler misin?"
-              placeholder="Mesaj gönder…"
+              aria-label="${escapeHtml(t("sim.promptAria"))}"
+              data-i18n-aria="sim.promptAria"
+              data-i18n-placeholder="sim.promptPlaceholder"
+              value="${escapeHtml(t("sim.defaultPrompt"))}"
+              placeholder="${escapeHtml(t("sim.promptPlaceholder"))}"
             />
             <button id="simSendBtn" type="submit" class="btn-primary btn-send">
-              <span>Gönder</span>
+              <span data-i18n="sim.send">${escapeHtml(t("sim.send"))}</span>
               <span aria-hidden="true">↵</span>
             </button>
           </form>
@@ -102,28 +108,30 @@ export async function initSimulator() {
               id="burnedKeyBtn"
               type="button"
               class="scen-btn"
-              title="Geçici bir anahtar üretir, yakar ve onunla istek atar. Mevcut anahtarınız etkilenmez."
+              data-i18n-title="sim.burnedTitle"
+              title="${escapeHtml(t("sim.burnedTitle"))}"
             >
               <span class="scen-badge err mono">401</span>
-              <span id="burnedKeyLabel">Yanmış Anahtar</span>
+              <span id="burnedKeyLabel" data-i18n="sim.burnedBtn">${escapeHtml(t("sim.burnedBtn"))}</span>
             </button>
             <button id="loopBugBtn" type="button" class="scen-btn">
               <span class="scen-badge err mono">402</span>
-              <span id="loopBtnLabel">${LOOP_LABEL}</span>
+              <span id="loopBtnLabel" data-i18n="sim.loopBtn">${escapeHtml(t("sim.loopBtn"))}</span>
             </button>
           </div>
         </div>
 
         <div class="term">
           <header class="term-head">
-            <span>Konsol <span class="term-sub">· Uygulama çıktısı</span></span>
-            <button id="clearConsoleBtn" type="button" class="btn-text">Temizle</button>
+            <span><span data-i18n="sim.console">${escapeHtml(t("sim.console"))}</span> <span class="term-sub" data-i18n="sim.consoleSub">${escapeHtml(t("sim.consoleSub"))}</span></span>
+            <button id="clearConsoleBtn" type="button" class="btn-text" data-i18n="sim.clear">${escapeHtml(t("sim.clear"))}</button>
           </header>
           <div id="simConsole" class="console mono" aria-live="polite"></div>
         </div>
       </div>
     </section>
   `;
+  applyStaticI18n(root);
 
   async function loadSimModels() {
     try {
@@ -174,7 +182,7 @@ export async function initSimulator() {
 
   function renderConsole() {
     if (!events.length) {
-      consoleEl.innerHTML = `<div class="console-empty">Hazır · Bir mesaj gönderin veya ihlal senaryosu tetikleyin</div>`;
+      consoleEl.innerHTML = `<div class="console-empty">${escapeHtml(t("sim.ready"))}</div>`;
       return;
     }
 
@@ -218,7 +226,7 @@ export async function initSimulator() {
         errType: "NO_KEY",
         tag,
         model: targetModel,
-        text: "Önce panelden bir Burner Key üretin veya buraya yapıştırın.",
+        text: t("sim.noKey"),
       });
       return { ok: false, status: 0 };
     }
@@ -229,7 +237,7 @@ export async function initSimulator() {
         const text =
           res.data?.choices?.[0]?.message?.content ||
           res.data?.content?.[0]?.text ||
-          "Yanıt alındı.";
+          t("sim.okFallback");
         const usage = res.data?.usage || {};
         const tokens =
           usage.total_tokens ||
@@ -251,7 +259,7 @@ export async function initSimulator() {
           errType: err.code || err.type || "api_error",
           tag,
           model: targetModel,
-          text: err.message || "İstek engellendi.",
+          text: err.message || t("sim.blockedFallback"),
         });
       }
       window.dispatchEvent(new CustomEvent("burner:activity"));
@@ -263,7 +271,7 @@ export async function initSimulator() {
         errType: "NETWORK",
         tag,
         model: targetModel,
-        text: err.message || "Proxy sunucusuna ulaşılamadı.",
+        text: err.message || t("sim.netFallback"),
       });
       return { ok: false, status: 0 };
     }
@@ -274,7 +282,7 @@ export async function initSimulator() {
       clearInterval(loopTimer);
       loopTimer = null;
     }
-    loopLabel.textContent = LOOP_LABEL;
+    loopLabel.textContent = t("sim.loopBtn");
     loopBtn.classList.remove("is-running");
   }
 
@@ -284,7 +292,7 @@ export async function initSimulator() {
     e.preventDefault();
     const prompt = promptInput.value.trim();
     if (!prompt || loopTimer) return;
-    await runProxyCall(modelSelect.value, prompt, "Sohbet");
+    await runProxyCall(modelSelect.value, prompt, t("sim.tagChat"));
   });
 
   const burnedBtn = document.getElementById("burnedKeyBtn");
@@ -292,10 +300,10 @@ export async function initSimulator() {
   burnedBtn.addEventListener("click", async () => {
     if (loopTimer || burnedBtn.disabled) return;
     burnedBtn.disabled = true;
-    burnedLabel.textContent = "Yakılıyor…";
+    burnedLabel.textContent = t("sim.burning");
     try {
       const demo = await createKey({
-        name: "401 Demo · Yanmış Anahtar",
+        name: `401 Demo · ${t("sim.tagBurned")}`,
         budget_limit_usd: 0.005,
         ttl_minutes: 15,
         allowed_models: ["*"],
@@ -304,15 +312,18 @@ export async function initSimulator() {
       await revokeKey(demo.id);
       pushEvent({
         info: true,
-        tag: "Kill Switch",
+        tag: t("sim.tagKill"),
         model: modelSelect.value,
-        text: `Geçici anahtar #${String(demo.id).padStart(3, "0")} (${demo.key_preview}) üretildi ve yakıldı. Şimdi bu anahtarla istek atılıyor…`,
+        text: t("sim.burnedInfo", {
+          id: String(demo.id).padStart(3, "0"),
+          preview: demo.key_preview,
+        }),
       });
       window.dispatchEvent(new CustomEvent("burner:activity"));
       await runProxyCall(
         modelSelect.value,
-        "Yakılmış anahtarla istek deneniyor.",
-        "Yanmış Anahtar",
+        t("sim.burnedPrompt"),
+        t("sim.tagBurned"),
         demo.api_key
       );
     } catch (err) {
@@ -320,13 +331,13 @@ export async function initSimulator() {
         ok: false,
         status: 0,
         errType: "DEMO",
-        tag: "Yanmış Anahtar",
+        tag: t("sim.tagBurned"),
         model: modelSelect.value,
-        text: err.message || "Demo anahtar hazırlanamadı.",
+        text: err.message || t("sim.burnedErr"),
       });
     } finally {
       burnedBtn.disabled = false;
-      burnedLabel.textContent = "Yanmış Anahtar";
+      burnedLabel.textContent = t("sim.burnedBtn");
     }
   });
 
@@ -344,17 +355,33 @@ export async function initSimulator() {
       if (inFlight) return;
       inFlight = true;
       loopCount += 1;
-      loopLabel.textContent = `Durdur · ${String(loopCount).padStart(3, "0")} istek`;
+      loopLabel.textContent = t("sim.loopStop", {
+        count: String(loopCount).padStart(3, "0"),
+      });
       const res = await runProxyCall(
         modelSelect.value,
         `Agent loop retry #${loopCount}`,
-        "Sonsuz Döngü"
+        t("sim.tagLoop")
       );
       inFlight = false;
       if (!res.ok) {
         stopLoop();
       }
     }, 350);
+  });
+
+  window.addEventListener("burner:lang-change", () => {
+    applyStaticI18n(root);
+    if (DEFAULT_PROMPTS.has(promptInput.value.trim())) {
+      promptInput.value = t("sim.defaultPrompt");
+    }
+    if (!loopTimer) {
+      loopLabel.textContent = t("sim.loopBtn");
+    }
+    if (!burnedBtn.disabled) {
+      burnedLabel.textContent = t("sim.burnedBtn");
+    }
+    renderConsole();
   });
 
   window.addEventListener("burner:unauthorized", stopLoop);

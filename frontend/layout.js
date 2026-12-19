@@ -4,6 +4,8 @@
  * Owner: Utku
  */
 
+import { applyStaticI18n, getLang, t, toggleLang } from "./i18n.js";
+
 const THEME_KEY = "burner:theme";
 const SPLIT_KEY = "burner:split";
 const DASH_SPLIT_KEY = "burner:dashSplit";
@@ -53,13 +55,13 @@ function setupTheme() {
     if (theme === "light") {
       document.documentElement.dataset.theme = "light";
       btn.innerHTML = MOON_ICON;
-      btn.setAttribute("aria-label", "Koyu Temaya Geç");
-      btn.title = "Koyu Tema";
+      btn.setAttribute("aria-label", t("nav.themeToDark"));
+      btn.title = t("nav.themeToDark");
     } else {
       delete document.documentElement.dataset.theme;
       btn.innerHTML = SUN_ICON;
-      btn.setAttribute("aria-label", "Açık Temaya Geç");
-      btn.title = "Açık Tema";
+      btn.setAttribute("aria-label", t("nav.themeToLight"));
+      btn.title = t("nav.themeToLight");
     }
   }
 
@@ -70,6 +72,26 @@ function setupTheme() {
     apply(next);
     writeStore(THEME_KEY, next);
   });
+
+  window.addEventListener("burner:lang-change", () => apply(currentTheme()));
+}
+
+function setupLang() {
+  const btn = document.getElementById("langToggleBtn");
+  const sync = () => {
+    const lang = getLang();
+    document.documentElement.lang = lang;
+    document.title = t("meta.title");
+    if (btn) {
+      btn.textContent = lang.toUpperCase();
+      btn.title = t("nav.langToggleTitle");
+      btn.setAttribute("aria-label", t("nav.langToggleTitle"));
+    }
+    applyStaticI18n(document);
+  };
+  sync();
+  btn?.addEventListener("click", toggleLang);
+  window.addEventListener("burner:lang-change", sync);
 }
 
 /* ---------- Magnetic-snap panel resizers ---------- */
@@ -247,6 +269,7 @@ function setupResizers() {
 }
 
 export function initLayout() {
+  setupLang();
   setupTheme();
   setupResizers();
 }

@@ -19,6 +19,7 @@ import {
   fetchProviders,
   revokeKey,
 } from "./api.js";
+import { applyStaticI18n, getLang, t } from "./i18n.js";
 
 const EYE_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1 8s2.5-5 7-5 7 5 7 5-2.5 5-7 5-7-5-7-5z" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="1.75" fill="currentColor"/></svg>`;
 const EYE_OFF_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1 8s2.5-5 7-5 7 5 7 5-2.5 5-7 5-7-5-7-5z" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M2 14L14 2" stroke="currentColor" stroke-width="1.3"/></svg>`;
@@ -27,45 +28,45 @@ const PLAY_ICON = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" a
 const CLEAR_ICON = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3.25c0-.41.34-.75.75-.75h2.5c.41 0 .75.34.75.75V4.5m1.5 0-.6 7.6a1.25 1.25 0 0 1-1.25 1.15H6.35a1.25 1.25 0 0 1-1.25-1.15L4.5 4.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 const KEY_TEMPLATES = {
-  quick: { name: "Hızlı Test", budget: 0.05, ttl: 15, maxRequests: 10 },
-  cursor: { name: "Cursor", budget: 2.0, ttl: 120, maxRequests: 200 },
+  quick: { nameKey: "keys.tplQuick", budget: 0.05, ttl: 15, maxRequests: 10 },
+  cursor: { nameKey: "keys.tplCursor", budget: 2.0, ttl: 120, maxRequests: 200 },
 };
 
-// Providers offered in "Gerçek" mode (mock has its own tab; custom needs a base URL).
+// Providers offered in "Live" mode (mock has its own tab; custom needs a base URL).
 const LIVE_EXCLUDED = new Set(["mock", "custom"]);
 
 // Every burner key may call any model by default; backend treats "*" as a wildcard.
 const ALL_MODELS = ["*"];
 
 const REQ_LIMIT_OPTIONS = [
-  ["Sınırsız", "unlimited"],
-  ["10", 10],
-  ["50", 50],
-  ["200", 200],
-  ["Özel", "custom"],
+  ["drawer.reqLimitUnlimited", "unlimited", true],
+  ["10", 10, false],
+  ["50", 50, false],
+  ["200", 200, false],
+  ["drawer.reqLimitCustom", "custom", true],
 ];
 
 const TTL_OPTIONS = [
-  ["15m", 15],
-  ["1h", 60],
-  ["24h", 1440],
-  ["Özel", "custom"],
+  ["15m", 15, false],
+  ["1h", 60, false],
+  ["24h", 1440, false],
+  ["drawer.ttlCustom", "custom", true],
 ];
 
 const TTL_UNITS = [
-  ["dk", "min", 1],
-  ["saat", "hour", 60],
-  ["gün", "day", 1440],
+  ["drawer.ttlUnitMin", "min", 1],
+  ["drawer.ttlUnitHour", "hour", 60],
+  ["drawer.ttlUnitDay", "day", 1440],
 ];
 
 const MAX_TTL_MINUTES = 43200;
 
 const QUOTA_OPTIONS = [
-  ["$0.005", 0.005],
-  ["$0.05", 0.05],
-  ["$0.50", 0.5],
-  ["$5.00", 5],
-  ["Özel", "custom"],
+  ["$0.005", 0.005, false],
+  ["$0.05", 0.05, false],
+  ["$0.50", 0.5, false],
+  ["$5.00", 5, false],
+  ["drawer.quotaCustom", "custom", true],
 ];
 
 const BURN_CONFIRM_MS = 3000;
@@ -206,35 +207,37 @@ function pruneRawKeys(keys) {
 
 function formatTime(iso) {
   if (!iso) return "--:--:--";
-  return new Date(iso).toLocaleTimeString("tr-TR", {
+  const locale = getLang() === "en" ? "en-US" : "tr-TR";
+  return new Date(iso).toLocaleTimeString(locale, {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
+    hour12: false,
   });
 }
 
 function formatCountdown(ms) {
   const total = Math.floor(ms / 1000);
-  if (total <= 0) return "Doldu";
-  if (total < 60) return `${total}sn`;
+  if (total <= 0) return t("keys.timeExpired");
+  if (total < 60) return `${total}${t("keys.unitSec")}`;
   if (total < 3600) {
     const m = Math.floor(total / 60);
     const s = total % 60;
-    return `${m}dk ${String(s).padStart(2, "0")}sn`;
+    return `${m}${t("keys.unitMin")} ${String(s).padStart(2, "0")}${t("keys.unitSec")}`;
   }
   if (total < 86400) {
     const h = Math.floor(total / 3600);
     const m = Math.floor((total % 3600) / 60);
-    return `${h}sa ${m}dk`;
+    return `${h}${t("keys.unitHour")} ${m}${t("keys.unitMin")}`;
   }
   const days = Math.floor(total / 86400);
   if (days > 365) {
     const y = Math.floor(days / 365);
     const remDays = days % 365;
-    return `${y}y ${remDays}g`;
+    return `${y}${t("keys.unitYear")} ${remDays}${t("keys.unitDay")}`;
   }
   const remHours = Math.floor((total % 86400) / 3600);
-  return `${days}g ${remHours}sa`;
+  return `${days}${t("keys.unitDay")} ${remHours}${t("keys.unitHour")}`;
 }
 
 function formatExpiryTooltip(iso) {
@@ -242,9 +245,10 @@ function formatExpiryTooltip(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
   const pad = (n) => String(n).padStart(2, "0");
-  return `Bitiş: ${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(
+  const dateStr = `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(
     d.getHours()
   )}:${pad(d.getMinutes())}`;
+  return t("keys.expiryPrefix", { date: dateStr });
 }
 
 function formatUsdReadout(val) {
@@ -257,10 +261,11 @@ function formatUsdReadout(val) {
 
 function segButtons(options, current) {
   return options
-    .map(
-      ([label, value]) =>
-        `<button type="button" data-val="${value}" aria-pressed="${value === current}">${label}</button>`
-    )
+    .map(([label, value, isKey]) => {
+      const text = isKey ? t(label) : label;
+      const attr = isKey ? ` data-i18n="${label}"` : "";
+      return `<button type="button" data-val="${value}" aria-pressed="${value === current}"${attr}>${text}</button>`;
+    })
     .join("");
 }
 
@@ -269,19 +274,19 @@ function renderShell(root) {
     <div class="dash-wrap">
       <section class="kpi-strip" aria-label="Özet metrikler">
         <article class="kpi-card">
-          <span class="kpi-label">Aktif Anahtar</span>
+          <span class="kpi-label" data-i18n="kpi.activeKeys">Aktif Anahtar</span>
           <strong id="kpiActiveKeys" class="kpi-val mono">0</strong>
         </article>
         <article class="kpi-card">
-          <span class="kpi-label">Toplam Harcama ($)</span>
+          <span class="kpi-label" data-i18n="kpi.totalSpent">Toplam Harcama ($)</span>
           <strong id="kpiTotalSpent" class="kpi-val mono">$0.0000</strong>
         </article>
         <article class="kpi-card">
-          <span class="kpi-label">Kalan Bütçe ($)</span>
+          <span class="kpi-label" data-i18n="kpi.remainingBudget">Kalan Bütçe ($)</span>
           <strong id="kpiRemainingBudget" class="kpi-val mono">$0.0000</strong>
         </article>
         <article class="kpi-card">
-          <span class="kpi-label">Engellenen İstek (401/402)</span>
+          <span class="kpi-label" data-i18n="kpi.blocked">Engellenen İstek (401/402)</span>
           <strong id="kpiBlockedRequests" class="kpi-val mono">0</strong>
         </article>
       </section>
@@ -289,30 +294,30 @@ function renderShell(root) {
       <section class="panel panel-projects" aria-label="Proje maliyet özeti">
         <header class="panel-head">
           <div class="panel-title-group">
-            <h2>Proje Maliyet Özeti</h2>
+            <h2 data-i18n="proj.title">Proje Maliyet Özeti</h2>
             <span id="planPill" class="plan-pill">Community</span>
           </div>
-          <button id="exportCsvBtn" type="button" class="btn-csv" title="Log ve maliyet verilerini CSV olarak indir">
+          <button id="exportCsvBtn" type="button" class="btn-csv" data-i18n-title="proj.csvTitle" title="Log ve maliyet verilerini CSV olarak indir">
             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
               <path d="M8 2.5v7.5m0 0-3-3m3 3 3-3M2.75 11.5v1.25c0 .41.34.75.75.75h9c.41 0 .75-.34.75-.75V11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
-            <span id="exportCsvLabel">CSV İndir</span>
+            <span id="exportCsvLabel" data-i18n="proj.csvBtn">CSV İndir</span>
           </button>
         </header>
         <div id="projectsSummaryBody" class="projects-strip">
-          <span class="projects-empty">Henüz proje verisi yok.</span>
+          <span class="projects-empty" data-i18n="proj.empty">Henüz proje verisi yok.</span>
         </div>
       </section>
 
       <div class="dash-main">
         <section class="panel panel-keys">
           <header class="panel-head">
-            <h2>Anahtarlar</h2>
+            <h2 data-i18n="keys.title">Anahtarlar</h2>
             <div class="panel-actions">
               <button id="revokeAllBtn" type="button" class="btn-revoke-all" hidden>Tümünü İptal Et</button>
               <div id="keyFilter" class="seg" role="group" aria-label="Anahtar filtresi">
-                <button type="button" data-val="active" aria-pressed="true">Aktif <span class="seg-count" id="countActive">0</span></button>
-                <button type="button" data-val="all" aria-pressed="false">Tümü <span class="seg-count" id="countAll">0</span></button>
+                <button type="button" data-val="active" aria-pressed="true"><span data-i18n="keys.filterActive">Aktif</span> <span class="seg-count" id="countActive">0</span></button>
+                <button type="button" data-val="all" aria-pressed="false"><span data-i18n="keys.filterAll">Tümü</span> <span class="seg-count" id="countAll">0</span></button>
               </div>
             </div>
           </header>
@@ -320,14 +325,14 @@ function renderShell(root) {
             <table class="tbl key-tbl">
               <thead>
                 <tr>
-                  <th>Anahtar</th>
-                  <th>Kota</th>
-                  <th>Kalan</th>
+                  <th data-i18n="keys.colKey">Anahtar</th>
+                  <th data-i18n="keys.colQuota">Kota</th>
+                  <th data-i18n="keys.colRemaining">Kalan</th>
                   <th class="r"><span lang="en">Kill Switch</span></th>
                 </tr>
               </thead>
               <tbody id="keysTableBody">
-                <tr class="empty"><td colspan="4">Yükleniyor…</td></tr>
+                <tr class="empty"><td colspan="4" data-i18n="keys.loading">Yükleniyor…</td></tr>
               </tbody>
             </table>
           </div>
@@ -348,14 +353,14 @@ function renderShell(root) {
         <section class="panel panel-log">
           <header class="panel-head">
             <div class="panel-title-group">
-              <h2>Canlı Loglar</h2>
+              <h2 data-i18n="logs.title">Canlı Loglar</h2>
               <span id="livePill" class="live-pill"><span class="pulse-dot" aria-hidden="true"></span><span id="livePillText">Canlı</span></span>
             </div>
             <div class="log-controls">
               <div id="logFilter" class="seg seg-xs" role="group" aria-label="Log durum filtresi">
-                <button type="button" data-val="all" aria-pressed="true">Tümü</button>
+                <button type="button" data-val="all" aria-pressed="true" data-i18n="logs.filterAll">Tümü</button>
                 <button type="button" data-val="2xx" aria-pressed="false">200</button>
-                <button type="button" data-val="4xx" aria-pressed="false">Hata</button>
+                <button type="button" data-val="4xx" aria-pressed="false" data-i18n="logs.filterErr">Hata</button>
               </div>
               <button
                 id="logPauseBtn"
@@ -369,6 +374,8 @@ function renderShell(root) {
                 id="logClearBtn"
                 class="icon-btn icon-btn-sm"
                 type="button"
+                data-i18n-title="logs.clearTitle"
+                data-i18n-aria="logs.clearTitle"
                 title="Logları Temizle"
                 aria-label="Logları Temizle"
               >${CLEAR_ICON}</button>
@@ -378,15 +385,15 @@ function renderShell(root) {
             <table class="tbl log-tbl">
               <thead>
                 <tr>
-                  <th>Saat</th>
-                  <th>Kod</th>
-                  <th>Anahtar</th>
-                  <th>Detay</th>
-                  <th class="r">Maliyet</th>
+                  <th data-i18n="logs.colTime">Saat</th>
+                  <th data-i18n="logs.colCode">Kod</th>
+                  <th data-i18n="logs.colKey">Anahtar</th>
+                  <th data-i18n="logs.colDetail">Detay</th>
+                  <th class="r" data-i18n="logs.colCost">Maliyet</th>
                 </tr>
               </thead>
               <tbody id="logsTableBody">
-                <tr class="empty"><td colspan="5">Henüz istek yok</td></tr>
+                <tr class="empty"><td colspan="5" data-i18n="logs.empty">Henüz istek yok</td></tr>
               </tbody>
             </table>
           </div>
@@ -412,10 +419,10 @@ function renderDrawer() {
     >
       <header class="drawer-head">
         <div>
-          <h2 id="drawerTitle">Yeni Anahtar</h2>
-          <p class="drawer-sub">Bütçe ve süre kısıtlı geçici erişim anahtarı oluşturun.</p>
+          <h2 id="drawerTitle" data-i18n="drawer.title">Yeni Anahtar</h2>
+          <p class="drawer-sub" data-i18n="drawer.sub">Bütçe ve süre kısıtlı geçici erişim anahtarı oluşturun.</p>
         </div>
-        <button id="closeDrawerBtn" class="icon-btn" type="button" aria-label="Kapat" title="Kapat (Esc)">
+        <button id="closeDrawerBtn" class="icon-btn" type="button" data-i18n-aria="drawer.close" data-i18n-title="drawer.close" aria-label="Kapat" title="Kapat (Esc)">
           <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
             <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
           </svg>
@@ -424,39 +431,39 @@ function renderDrawer() {
 
       <form id="createKeyForm" class="drawer-body" autocomplete="off">
         <div class="field">
-          <label class="label" for="keyName">Etiket / Uygulama</label>
+          <label class="label" for="keyName" data-i18n="drawer.nameLabel">Etiket / Uygulama</label>
           <input id="keyName" class="input" type="text" required maxlength="80" value="Cursor BYOK Demo" />
         </div>
 
         <div class="field-grid-2">
           <div class="field">
-            <label class="label" for="keyProjectTag">Proje Etiketi</label>
+            <label class="label" for="keyProjectTag" data-i18n="drawer.projectLabel">Proje Etiketi</label>
             <input id="keyProjectTag" class="input mono" type="text" maxlength="80" placeholder="banana-studio" />
           </div>
           <div class="field">
-            <label class="label" for="keyOwnerEmail">Sahip E-posta</label>
+            <label class="label" for="keyOwnerEmail" data-i18n="drawer.ownerLabel">Sahip E-posta</label>
             <input id="keyOwnerEmail" class="input" type="email" maxlength="160" placeholder="dev@ekip.com" />
           </div>
         </div>
 
         <div class="field">
           <div class="label">
-            <span>Kasa (Master Key)</span>
+            <span data-i18n="drawer.vaultLabel">Kasa (Master Key)</span>
             <span id="vaultBadge" class="badge">Mock</span>
           </div>
           <div id="vaultTabs" class="seg full" role="group" aria-label="Kasa modu">
-            <button type="button" data-val="mock" aria-pressed="true">Mock</button>
-            <button type="button" data-val="live" aria-pressed="false">Gerçek</button>
+            <button type="button" data-val="mock" aria-pressed="true" data-i18n="drawer.vaultMock">Mock</button>
+            <button type="button" data-val="live" aria-pressed="false" data-i18n="drawer.vaultLive">Gerçek</button>
           </div>
           <div id="vaultMockPane" class="vault-pane">
             <div id="vaultList" class="opts one">
-              <div class="opt"><span class="txt muted">Yükleniyor…</span></div>
+              <div class="opt"><span class="txt muted" data-i18n="keys.loading">Yükleniyor…</span></div>
             </div>
           </div>
           <div id="vaultLivePane" class="vault-pane" hidden>
             <div id="liveSaved" class="opts one"></div>
             <div id="liveNewRow" class="live-new">
-              <select id="liveProvider" class="select" aria-label="Sağlayıcı"></select>
+              <select id="liveProvider" class="select" aria-label="Provider"></select>
               <div class="secret-row">
                 <input
                   id="liveKey"
@@ -465,18 +472,18 @@ function renderDrawer() {
                   autocomplete="off"
                   spellcheck="false"
                   placeholder="Master API Key"
-                  aria-label="Gerçek master API anahtarı"
+                  aria-label="Master API Key"
                 />
-                <button id="liveKeyEye" class="eye" type="button" aria-label="Anahtarı göster" aria-pressed="false">${EYE_ICON}</button>
+                <button id="liveKeyEye" class="eye" type="button" data-i18n-aria="auth.showKey" aria-label="Anahtarı göster" aria-pressed="false">${EYE_ICON}</button>
               </div>
             </div>
-            <p class="hint">Anahtar yerel backend'de şifrelenip saklanır, tarayıcıda tutulmaz. Gerçek anahtar ile yapılan istekler kredi harcar.</p>
+            <p class="hint" data-i18n="drawer.vaultHint">Anahtar yerel backend'de şifrelenip saklanır, tarayıcıda tutulmaz. Gerçek anahtar ile yapılan istekler kredi harcar.</p>
           </div>
         </div>
 
         <div class="field">
-          <div class="label"><span>Süre (TTL)</span><b id="ttlReadout"></b></div>
-          <div id="ttlSeg" class="seg full" role="group" aria-label="Süre">
+          <div class="label"><span data-i18n="drawer.ttlLabel">Süre (TTL)</span><b id="ttlReadout"></b></div>
+          <div id="ttlSeg" class="seg full" role="group" aria-label="TTL">
             ${segButtons(TTL_OPTIONS, state.ttlCustom ? "custom" : state.ttl)}
           </div>
           <div id="ttlCustomRow" class="custom-row" hidden>
@@ -488,20 +495,20 @@ function renderDrawer() {
               step="1"
               value="30"
               inputmode="numeric"
-              aria-label="Özel süre değeri"
+              aria-label="Custom TTL"
             />
-            <div id="ttlUnitSeg" class="seg custom-units" role="group" aria-label="Süre birimi">
+            <div id="ttlUnitSeg" class="seg custom-units" role="group" aria-label="TTL unit">
               ${TTL_UNITS.map(
-                ([label, key]) =>
-                  `<button type="button" data-val="${key}" aria-pressed="${key === state.ttlUnit}">${label}</button>`
+                ([labelKey, key]) =>
+                  `<button type="button" data-val="${key}" aria-pressed="${key === state.ttlUnit}" data-i18n="${labelKey}">${t(labelKey)}</button>`
               ).join("")}
             </div>
           </div>
         </div>
 
         <div class="field">
-          <div class="label"><span>Kota (USD)</span><b id="quotaReadout"></b></div>
-          <div id="quotaSeg" class="seg full compact" role="group" aria-label="Kota">
+          <div class="label"><span data-i18n="drawer.quotaLabel">Kota (USD)</span><b id="quotaReadout"></b></div>
+          <div id="quotaSeg" class="seg full compact" role="group" aria-label="Quota">
             ${segButtons(QUOTA_OPTIONS, state.budgetCustom ? "custom" : state.budget)}
           </div>
           <div id="quotaCustomRow" class="custom-row custom-row-prefix" hidden>
@@ -514,14 +521,14 @@ function renderDrawer() {
               min="0.001"
               placeholder="0.25"
               inputmode="decimal"
-              aria-label="Özel kota tutarı (USD)"
+              aria-label="Custom quota (USD)"
             />
           </div>
         </div>
 
         <div class="field">
-          <div class="label"><span>İstek Limiti</span><b id="reqLimitReadout"></b></div>
-          <div id="reqLimitSeg" class="seg full compact" role="group" aria-label="İstek limiti">
+          <div class="label"><span data-i18n="drawer.reqLimitLabel">İstek Limiti</span><b id="reqLimitReadout"></b></div>
+          <div id="reqLimitSeg" class="seg full compact" role="group" aria-label="Request limit">
             ${segButtons(REQ_LIMIT_OPTIONS, state.reqLimitCustom ? "custom" : state.reqLimit)}
           </div>
           <div id="reqLimitCustomRow" class="custom-row" hidden>
@@ -534,17 +541,17 @@ function renderDrawer() {
               step="1"
               value="25"
               inputmode="numeric"
-              aria-label="Özel istek limiti"
+              aria-label="Custom request limit"
             />
-            <span class="custom-unit-label">istek</span>
+            <span class="custom-unit-label" data-i18n="drawer.reqLimitUnit">istek</span>
           </div>
         </div>
 
         <div class="field">
-          <div class="label"><span>İzinli Modeller</span><b id="modelScopeReadout"></b></div>
-          <div id="modelScopeSeg" class="seg full" role="group" aria-label="İzinli modeller">
-            <button type="button" data-val="all" aria-pressed="true">Tüm Modeller (*)</button>
-            <button type="button" data-val="custom" aria-pressed="false">Seçili</button>
+          <div class="label"><span data-i18n="drawer.modelsLabel">İzinli Modeller</span><b id="modelScopeReadout"></b></div>
+          <div id="modelScopeSeg" class="seg full" role="group" aria-label="Allowed models">
+            <button type="button" data-val="all" aria-pressed="true" data-i18n="drawer.modelsAll">Tüm Modeller (*)</button>
+            <button type="button" data-val="custom" aria-pressed="false" data-i18n="drawer.modelsSelected">Seçili</button>
           </div>
           <div id="modelScopePane" class="model-scope-pane" hidden>
             <div id="modelCheckList" class="model-checks"></div>
@@ -552,8 +559,9 @@ function renderDrawer() {
               id="customModelsInput"
               class="input mono"
               type="text"
+              data-i18n-placeholder="drawer.modelsPlaceholder"
               placeholder="Özel modeller: openai/gpt-4o-mini, dall-e-3"
-              aria-label="Virgülle ayrılmış ek model adları"
+              aria-label="Custom models"
             />
           </div>
         </div>
@@ -561,45 +569,45 @@ function renderDrawer() {
         <p id="formError" class="form-error" hidden></p>
 
         <button id="createKeyBtn" type="submit" class="btn-primary btn-block">
-          <span>Anahtar Üret</span>
+          <span data-i18n="drawer.createBtn">Anahtar Üret</span>
           <span aria-hidden="true">↵</span>
         </button>
 
         <section id="newKeyBanner" class="reveal" hidden>
           <div class="reveal-head">
-            <span id="revealHeadTitle">Tek Seferlik · Şimdi Kopyala</span>
-            <button id="closeBannerBtn" class="reveal-close" type="button" aria-label="Kapat">×</button>
+            <span id="revealHeadTitle" data-i18n="banner.oneTime">Tek Seferlik · Şimdi Kopyala</span>
+            <button id="closeBannerBtn" class="reveal-close" type="button" data-i18n-aria="drawer.close" aria-label="Kapat">×</button>
           </div>
           <div class="reveal-rows">
             <div class="reveal-row">
               <div class="reveal-meta"><span lang="en">API Key</span></div>
               <div class="reveal-line">
-                <code id="newKeyValue" class="reveal-code" title="Kopyalamak için tıkla"></code>
-                <button id="copyNewKeyBtn" class="reveal-copy" type="button" data-copy-kind="key">Kopyala</button>
+                <code id="newKeyValue" class="reveal-code"></code>
+                <button id="copyNewKeyBtn" class="reveal-copy" type="button" data-copy-kind="key" data-i18n="banner.copy">Kopyala</button>
               </div>
             </div>
             <div class="reveal-row">
               <div class="reveal-meta"><span lang="en">Base URL</span><span class="muted">Chatbox / Cursor / Cline</span></div>
               <div class="reveal-line">
-                <code id="revealBaseUrlVal" class="reveal-code" title="Kopyalamak için tıkla"></code>
-                <button class="reveal-copy" type="button" data-copy-kind="base">Kopyala</button>
+                <code id="revealBaseUrlVal" class="reveal-code"></code>
+                <button class="reveal-copy" type="button" data-copy-kind="base" data-i18n="banner.copy">Kopyala</button>
               </div>
             </div>
           </div>
           <div class="config-box">
             <div class="config-tabs-bar">
-              <div id="configTabs" class="seg seg-xs config-tabs" role="group" aria-label="BYOK konfigürasyon formatı">
+              <div id="configTabs" class="seg seg-xs config-tabs" role="group" aria-label="BYOK config">
                 <button type="button" data-val="cursor" aria-pressed="true">Cursor / Cline</button>
                 <button type="button" data-val="python" aria-pressed="false">Python</button>
                 <button type="button" data-val="js" aria-pressed="false">OpenRouter / JS</button>
                 <button type="button" data-val="curl" aria-pressed="false">curl</button>
               </div>
-              <button id="copyConfigSnippetBtn" class="reveal-copy" type="button">Kopyala</button>
+              <button id="copyConfigSnippetBtn" class="reveal-copy" type="button" data-i18n="banner.copy">Kopyala</button>
             </div>
             <pre id="configSnippet" class="config-snippet mono"></pre>
           </div>
           <div class="reveal-footer">
-            <button id="sendToSimBtn" type="button" class="btn-secondary">Simülatöre Aktar →</button>
+            <button id="sendToSimBtn" type="button" class="btn-secondary" data-i18n="banner.sendToSim">Simülatöre Aktar →</button>
           </div>
         </section>
       </form>
@@ -608,24 +616,29 @@ function renderDrawer() {
 }
 
 function getResolvedTtl() {
+  const minUnit = t("drawer.ttlUnitMin");
   if (!state.ttlCustom) {
-    return { valid: true, minutes: state.ttl, readout: `${state.ttl} dk` };
+    return { valid: true, minutes: state.ttl, readout: `${state.ttl} ${minUnit}` };
   }
   const input = document.getElementById("ttlCustomVal");
   const raw = input ? input.value.trim() : "";
   if (!raw) {
-    return { valid: false, minutes: null, readout: "Geçersiz" };
+    return { valid: false, minutes: null, readout: t("drawer.ttlInvalid") };
   }
   const val = Number(raw);
   if (!Number.isFinite(val) || val <= 0 || !Number.isInteger(val)) {
-    return { valid: false, minutes: null, readout: "Geçersiz" };
+    return { valid: false, minutes: null, readout: t("drawer.ttlInvalid") };
   }
-  const [unitLabel, , multiplier] = TTL_UNITS.find(([, key]) => key === state.ttlUnit) || TTL_UNITS[0];
+  const [unitLabelKey, , multiplier] =
+    TTL_UNITS.find(([, key]) => key === state.ttlUnit) || TTL_UNITS[0];
   const minutes = val * multiplier;
   if (minutes > MAX_TTL_MINUTES) {
-    return { valid: false, minutes: null, readout: "Maks. 30 gün" };
+    return { valid: false, minutes: null, readout: t("drawer.ttlMax") };
   }
-  const readout = state.ttlUnit === "min" ? `${val} dk` : `${val} ${unitLabel} (${minutes} dk)`;
+  const readout =
+    state.ttlUnit === "min"
+      ? `${val} ${minUnit}`
+      : `${val} ${t(unitLabelKey)} (${minutes} ${minUnit})`;
   return { valid: true, minutes, readout };
 }
 
@@ -636,11 +649,11 @@ function getResolvedBudget() {
   const input = document.getElementById("quotaCustomVal");
   const raw = input ? input.value.trim() : "";
   if (!raw) {
-    return { valid: false, budget: null, readout: "Tutar girin" };
+    return { valid: false, budget: null, readout: t("drawer.quotaEnter") };
   }
   const val = Number(raw);
   if (!Number.isFinite(val) || val <= 0) {
-    return { valid: false, budget: null, readout: "Geçersiz" };
+    return { valid: false, budget: null, readout: t("drawer.ttlInvalid") };
   }
   return { valid: true, budget: val, readout: formatUsdReadout(val) };
 }
@@ -648,26 +661,26 @@ function getResolvedBudget() {
 function getResolvedReqLimit() {
   if (!state.reqLimitCustom) {
     if (state.reqLimit === "unlimited") {
-      return { valid: true, maxRequests: null, readout: "Sınırsız" };
+      return { valid: true, maxRequests: null, readout: t("drawer.reqLimitUnlimited") };
     }
     const n = Number(state.reqLimit);
-    return { valid: true, maxRequests: n, readout: `${n} istek` };
+    return { valid: true, maxRequests: n, readout: t("drawer.reqLimitReadout", { count: n }) };
   }
   const input = document.getElementById("reqLimitCustomVal");
   const raw = input ? input.value.trim() : "";
   if (!raw) {
-    return { valid: false, maxRequests: null, readout: "Adet girin" };
+    return { valid: false, maxRequests: null, readout: t("drawer.reqLimitEnter") };
   }
   const val = Number(raw);
   if (!Number.isFinite(val) || !Number.isInteger(val) || val < 1 || val > 1_000_000) {
-    return { valid: false, maxRequests: null, readout: "1–1.000.000" };
+    return { valid: false, maxRequests: null, readout: "1–1,000,000" };
   }
-  return { valid: true, maxRequests: val, readout: `${val} istek` };
+  return { valid: true, maxRequests: val, readout: t("drawer.reqLimitReadout", { count: val }) };
 }
 
 function getResolvedAllowedModels() {
   if (state.modelScope === "all") {
-    return { valid: true, models: ALL_MODELS, readout: "Tümü (*)" };
+    return { valid: true, models: ALL_MODELS, readout: t("drawer.modelsAllReadout") };
   }
   const checked = Array.from(document.querySelectorAll('input[name="allowedModel"]:checked')).map(
     (el) => el.value.trim()
@@ -679,9 +692,13 @@ function getResolvedAllowedModels() {
     .filter(Boolean);
   const unique = Array.from(new Set([...checked, ...extra].filter(Boolean)));
   if (!unique.length) {
-    return { valid: false, models: [], readout: "En az 1 model" };
+    return { valid: false, models: [], readout: t("drawer.modelsPickOne") };
   }
-  return { valid: true, models: unique, readout: `${unique.length} model` };
+  return {
+    valid: true,
+    models: unique,
+    readout: t("drawer.modelsCountReadout", { count: unique.length }),
+  };
 }
 
 function syncCustomControls() {
@@ -754,10 +771,10 @@ function statusCell(k) {
     )}"></span>`;
   }
   const map = {
-    revoked: ["st st-burned", "Yakıldı"],
-    expired: ["st st-dead", "Süresi Doldu"],
-    budget_exceeded: ["st st-quota", "Kota Doldu"],
-    request_limit_exceeded: ["st st-quota", "İstek Doldu"],
+    revoked: ["st st-burned", t("keys.statusRevoked")],
+    expired: ["st st-dead", t("keys.statusExpired")],
+    budget_exceeded: ["st st-quota", t("keys.statusBudget")],
+    request_limit_exceeded: ["st st-quota", t("keys.statusReqLimit")],
   };
   const [cls, label] = map[k.status] || ["st st-dead", String(k.status)];
   return `<span class="${cls}">${escapeHtml(label)}</span>`;
@@ -765,17 +782,17 @@ function statusCell(k) {
 
 function burnButton(k) {
   if (k.is_revoked) {
-    return `<button class="burn" type="button" disabled>Yakıldı</button>`;
+    return `<button class="burn" type="button" disabled>${escapeHtml(t("keys.burned"))}</button>`;
   }
   if (state.burningId === k.id) {
-    return `<button class="burn confirm" type="button" disabled>Yakılıyor…</button>`;
+    return `<button class="burn confirm" type="button" disabled>${escapeHtml(t("keys.burning"))}</button>`;
   }
   if (state.pendingBurnId === k.id) {
-    return `<button class="burn confirm" type="button" data-burn-id="${k.id}">Onayla?</button>`;
+    return `<button class="burn confirm" type="button" data-burn-id="${k.id}">${escapeHtml(t("keys.burnConfirm"))}</button>`;
   }
   return `<button class="burn" type="button" data-burn-id="${k.id}" aria-label="${escapeHtml(
-    k.name
-  )} anahtarını yak">Yak</button>`;
+    t("keys.burnAria", { name: k.name })
+  )}">${escapeHtml(t("keys.burn"))}</button>`;
 }
 
 // Test is only "used up" when this exact key is already in the simulator's X-API-Key field.
@@ -783,17 +800,17 @@ function testButton(k) {
   if (k.status !== "active") return "";
   const raw = rawKeyFor(k);
   if (!raw) {
-    return `<button class="mini is-off" type="button" aria-disabled="true" title="Tam anahtar bu oturumda kayıtlı değil">Test →</button>`;
+    return `<button class="mini is-off" type="button" aria-disabled="true" title="${escapeHtml(t("keys.testMissingTitle"))}">${escapeHtml(t("keys.test"))}</button>`;
   }
   if (state.simKey === raw) {
-    return `<button class="mini is-loaded" type="button" aria-disabled="true" title="Bu anahtar simülatörde yüklü">Yüklü ✓</button>`;
+    return `<button class="mini is-loaded" type="button" aria-disabled="true" title="${escapeHtml(t("keys.testLoadedTitle"))}">${escapeHtml(t("keys.testLoaded"))}</button>`;
   }
-  return `<button class="mini" type="button" data-test-id="${k.id}" title="Anahtarı simülatöre aktar">Test →</button>`;
+  return `<button class="mini" type="button" data-test-id="${k.id}" title="${escapeHtml(t("keys.testTitle"))}">${escapeHtml(t("keys.test"))}</button>`;
 }
 
 function byokButton(k) {
   if (k.status !== "active") return "";
-  return `<button class="mini" type="button" data-config-id="${k.id}" title="BYOK yapılandırma örneklerini göster">BYOK</button>`;
+  return `<button class="mini" type="button" data-config-id="${k.id}" title="${escapeHtml(t("keys.byokTitle"))}">${escapeHtml(t("keys.byok"))}</button>`;
 }
 
 function rowHtml(k) {
@@ -807,16 +824,18 @@ function rowHtml(k) {
   const models = Array.isArray(k.allowed_models) ? k.allowed_models : ["*"];
   const isRestricted = models.length > 0 && !models.includes("*");
   const modelTag = isRestricted
-    ? ` <span class="model-tag" title="${escapeHtml(models.join(", "))}">· ${models.length} model</span>`
+    ? ` <span class="model-tag" title="${escapeHtml(models.join(", "))}">${escapeHtml(t("keys.modelCount", { count: models.length }))}</span>`
     : "";
   const projectBadge = k.project_tag
-    ? `<span class="project-badge mono" title="Proje: ${escapeHtml(k.project_tag)}">#${escapeHtml(k.project_tag)}</span>`
+    ? `<span class="project-badge mono" title="${escapeHtml(t("proj.badgeTitle", { tag: k.project_tag }))}">#${escapeHtml(k.project_tag)}</span>`
     : "";
   const ownerTag = k.owner_email
-    ? ` <span class="provider-tag" title="Sahip: ${escapeHtml(k.owner_email)}">· ${escapeHtml(k.owner_email)}</span>`
+    ? ` <span class="provider-tag" title="${escapeHtml(t("proj.ownerTitle", { email: k.owner_email }))}">· ${escapeHtml(k.owner_email)}</span>`
     : "";
   const reqCount = Number(k.request_count) || 0;
-  const reqLimit = k.max_requests ? ` / ${Number(k.max_requests)}` : "";
+  const reqLabel = k.max_requests
+    ? t("keys.requestsLimit", { count: reqCount, limit: Number(k.max_requests) })
+    : t("keys.requests", { count: reqCount });
   const expiryTitle = formatExpiryTooltip(k.expires_at);
 
   return `
@@ -827,12 +846,12 @@ function rowHtml(k) {
       )}</span><span class="k-name-text">${escapeHtml(k.name)}</span>${projectBadge}</div>
       <div class="sub"><button type="button" class="kpreview mono${rawKeyFor(k) ? "" : " is-masked"}" data-key-id="${
         k.id
-      }" aria-label="Tam anahtarı göster ve kopyala">${escapeHtml(k.key_preview)}</button><span class="provider-tag">${provider}</span>${modelTag}${ownerTag}</div>
+      }" aria-label="${escapeHtml(t("keys.popRevealAria"))}">${escapeHtml(k.key_preview)}</button><span class="provider-tag">${provider}</span>${modelTag}${ownerTag}</div>
     </td>
     <td class="nowrap">
-      <div class="meter ${pct >= 80 ? "hot" : ""}" title="%${pct.toFixed(1)}">${cells}</div>
+      <div class="meter ${pct >= 80 ? "hot" : ""}" title="${pct.toFixed(1)}%">${cells}</div>
       <div class="sub mono">$${spent.toFixed(4)} / $${budget.toFixed(4)}</div>
-      <div class="sub num">${Math.round(pct)}% · ${reqCount}${reqLimit} istek</div>
+      <div class="sub num">${Math.round(pct)}% · ${escapeHtml(reqLabel)}</div>
     </td>
     <td class="nowrap"${expiryTitle ? ` title="${escapeHtml(expiryTitle)}"` : ""}>${statusCell(k)}</td>
     <td class="r nowrap"><div class="row-actions">${byokButton(k)}${testButton(k)}${burnButton(k)}</div></td>
@@ -869,10 +888,10 @@ function setKeyPopContent(el, copied = false) {
   pop.classList.toggle("is-copied", copied);
   pop.querySelector(".key-pop-val").textContent = raw || (row ? row.key_preview : "");
   pop.querySelector(".key-pop-hint").textContent = copied
-    ? "✓ Kopyalandı"
+    ? t("keys.popCopied")
     : raw
-      ? "Kopyalamak için tıkla"
-      : "Tam anahtar bu oturumda kayıtlı değil";
+      ? t("keys.popClickCopy")
+      : t("keys.popMissing");
 }
 
 function positionKeyPop(el) {
@@ -913,7 +932,7 @@ async function copyKeyFromPreview(el) {
   try {
     await navigator.clipboard.writeText(raw);
   } catch {
-    keyPop.querySelector(".key-pop-hint").textContent = "Kopyalanamadı";
+    keyPop.querySelector(".key-pop-hint").textContent = t("keys.popCopyFailed");
     return;
   }
   setKeyPopContent(el, true);
@@ -971,16 +990,27 @@ function renderProjects() {
   if (!host) return;
   const list = Array.isArray(state.projectAnalytics) ? state.projectAnalytics : [];
   if (!list.length) {
-    host.innerHTML = `<span class="projects-empty">Henüz proje verisi yok.</span>`;
+    host.innerHTML = `<span class="projects-empty">${escapeHtml(t("proj.empty"))}</span>`;
     return;
   }
   host.innerHTML = list
     .map(
       (p) => `
-      <div class="proj-chip" title="Bütçe: $${Number(p.total_budget_usd || 0).toFixed(4)} · Toplam anahtar: ${p.key_count}">
+      <div class="proj-chip" title="${escapeHtml(
+        t("proj.chipTitle", {
+          budget: Number(p.total_budget_usd || 0).toFixed(4),
+          count: p.key_count,
+        })
+      )}">
         <span class="proj-tag mono">#${escapeHtml(p.project_tag)}</span>
         <strong class="mono">$${Number(p.total_spent_usd || 0).toFixed(4)}</strong>
-        <span class="proj-meta">${Number(p.request_count) || 0} istek · ${Number(p.active_keys) || 0} aktif / ${Number(p.revoked_keys) || 0} yakılan</span>
+        <span class="proj-meta">${escapeHtml(
+          t("proj.meta", {
+            reqs: Number(p.request_count) || 0,
+            active: Number(p.active_keys) || 0,
+            revoked: Number(p.revoked_keys) || 0,
+          })
+        )}</span>
       </div>`
     )
     .join("");
@@ -994,11 +1024,11 @@ function syncRevokeAllBtn() {
   btn.disabled = state.revokingAll;
   btn.classList.toggle("confirm", state.pendingRevokeAll);
   if (state.revokingAll) {
-    btn.textContent = "İptal Ediliyor…";
+    btn.textContent = t("keys.revokingAll");
   } else if (state.pendingRevokeAll) {
-    btn.textContent = `Emin misin? (${activeCount})`;
+    btn.textContent = t("keys.confirmRevokeAll", { count: activeCount });
   } else {
-    btn.textContent = "Tümünü İptal Et";
+    btn.textContent = t("keys.revokeAll");
   }
 }
 
@@ -1015,12 +1045,12 @@ function renderKeys() {
     rowSigs.clear();
     tbody.innerHTML = `<tr class="empty"><td colspan="4">${
       state.keys.length
-        ? `Aktif anahtar yok · <button type="button" class="link-btn" data-goto-all>Tümü sekmesine bakın</button>`
+        ? `${escapeHtml(t("keys.emptyNoActive"))}<button type="button" class="link-btn" data-goto-all>${escapeHtml(t("keys.gotoAll"))}</button>`
         : `<div class="empty-box">
-             <p class="empty-msg">Henüz anahtar yok. Hazır şablonla tek tıkla oluşturun veya <button type="button" class="link-btn" data-open-drawer>özel anahtar üretin</button>.</p>
+             <p class="empty-msg">${escapeHtml(t("keys.emptyMsgPrefix"))}<button type="button" class="link-btn" data-open-drawer>${escapeHtml(t("keys.emptyOpenDrawer"))}</button>${escapeHtml(t("keys.emptyMsgSuffix"))}</p>
              <div class="empty-templates">
-               <button type="button" class="tpl-btn" data-template="quick">Hızlı Test · <span class="mono">$0.05 / 15dk / 10 istek</span></button>
-               <button type="button" class="tpl-btn" data-template="cursor">Cursor · <span class="mono">$2.00 / 2sa / 200 istek</span></button>
+               <button type="button" class="tpl-btn" data-template="quick">${escapeHtml(t("keys.tplQuick"))} · <span class="mono">${escapeHtml(t("keys.tplQuickMeta"))}</span></button>
+               <button type="button" class="tpl-btn" data-template="cursor">${escapeHtml(t("keys.tplCursor"))} · <span class="mono">${escapeHtml(t("keys.tplCursorMeta"))}</span></button>
              </div>
            </div>`
     }</td></tr>`;
@@ -1102,9 +1132,9 @@ function renderLogs(logs = state.logs) {
 
   const tbody = document.getElementById("logsTableBody");
   if (!visible.length) {
-    tbody.innerHTML = `<tr class="empty"><td colspan="5">${
-      state.logFilter === "all" ? "Henüz istek yok" : "Bu filtreye uygun istek yok"
-    }</td></tr>`;
+    tbody.innerHTML = `<tr class="empty"><td colspan="5">${escapeHtml(
+      state.logFilter === "all" ? t("logs.empty") : t("logs.emptyFiltered")
+    )}</td></tr>`;
     return;
   }
 
@@ -1113,7 +1143,7 @@ function renderLogs(logs = state.logs) {
       const ok = log.status_code >= 200 && log.status_code < 300;
       const model = log.model ? modelLabel(log.model) : "-";
       const tokens = `${Number(log.input_tokens) || 0}/${Number(log.output_tokens) || 0} tok`;
-      const detail = ok ? `${model} · ${tokens}` : log.error_message || "Hata";
+      const detail = ok ? `${model} · ${tokens}` : log.error_message || t("logs.errFallback");
       const full = [log.burner_key_name || "-", log.model || "-", tokens, log.error_message || "OK"].join(" · ");
       return `
         <tr title="${escapeHtml(full)}">
@@ -1235,14 +1265,22 @@ export async function initDashboard() {
   const logPauseBtn = document.getElementById("logPauseBtn");
   const livePill = document.getElementById("livePill");
   const livePillText = document.getElementById("livePillText");
+  function syncLogPauseUi() {
+    if (logPauseBtn) {
+      logPauseBtn.setAttribute("aria-pressed", String(state.logsPaused));
+      logPauseBtn.innerHTML = state.logsPaused ? PLAY_ICON : PAUSE_ICON;
+      logPauseBtn.title = state.logsPaused ? t("logs.resumeTitle") : t("logs.pauseTitle");
+      logPauseBtn.setAttribute("aria-label", logPauseBtn.title);
+    }
+    livePill?.classList.toggle("is-paused", state.logsPaused);
+    if (livePillText) {
+      livePillText.textContent = state.logsPaused ? t("logs.paused") : t("logs.live");
+    }
+  }
+  syncLogPauseUi();
   logPauseBtn?.addEventListener("click", () => {
     state.logsPaused = !state.logsPaused;
-    logPauseBtn.setAttribute("aria-pressed", String(state.logsPaused));
-    logPauseBtn.innerHTML = state.logsPaused ? PLAY_ICON : PAUSE_ICON;
-    logPauseBtn.title = state.logsPaused ? "Akışı Devam Ettir" : "Akışı Duraklat";
-    logPauseBtn.setAttribute("aria-label", logPauseBtn.title);
-    livePill?.classList.toggle("is-paused", state.logsPaused);
-    if (livePillText) livePillText.textContent = state.logsPaused ? "Duraklatıldı" : "Canlı";
+    syncLogPauseUi();
     if (!state.logsPaused) {
       renderLogs();
     }
@@ -1326,6 +1364,7 @@ export async function initDashboard() {
   function buildConfigSnippet(tab, apiKey, baseUrl, sampleModel) {
     const key = apiKey || "<BURNER_API_KEY>";
     const v1 = `${baseUrl}/v1`;
+    const hi = t("banner.hello");
     if (tab === "python") {
       return `from openai import OpenAI
 
@@ -1335,7 +1374,7 @@ client = OpenAI(
 )
 resp = client.chat.completions.create(
     model="${sampleModel}",
-    messages=[{"role": "user", "content": "Merhaba"}],
+    messages=[{"role": "user", "content": "${hi}"}],
     stream=True,
 )`;
     }
@@ -1348,14 +1387,14 @@ const client = new OpenAI({
 });
 const res = await client.chat.completions.create({
   model: "${sampleModel}",
-  messages: [{ role: "user", content: "Merhaba" }],
+  messages: [{ role: "user", content: "${hi}" }],
 });`;
     }
     if (tab === "curl") {
       return `curl -N ${v1}/chat/completions \\
   -H "Authorization: Bearer ${key}" \\
   -H "Content-Type: application/json" \\
-  -d '{"model":"${sampleModel}","stream":true,"messages":[{"role":"user","content":"Merhaba"}]}'`;
+  -d '{"model":"${sampleModel}","stream":true,"messages":[{"role":"user","content":"${hi}"}]}'`;
     }
     return `Base URL : ${v1}
 API Key  : ${key}
@@ -1420,13 +1459,13 @@ Model    : ${sampleModel}
 
     const badge = document.getElementById("vaultBadge");
     if (!live) {
-      badge.textContent = "Mock";
+      badge.textContent = t("drawer.vaultBadgeMock");
       badge.className = "badge";
     } else if (liveReady()) {
-      badge.textContent = "● Canlı";
+      badge.textContent = t("drawer.vaultBadgeLive");
       badge.className = "badge badge-live";
     } else {
-      badge.textContent = "Key bekleniyor";
+      badge.textContent = t("drawer.vaultBadgeWait");
       badge.className = "badge badge-wait";
     }
   }
@@ -1451,7 +1490,7 @@ Model    : ${sampleModel}
           </label>`
           )
           .join("")
-      : `<div class="opt"><span class="txt muted">Mock kasa yok · varsayılan kullanılacak</span></div>`;
+      : `<div class="opt"><span class="txt muted">${escapeHtml(t("drawer.vaultNoMock"))}</span></div>`;
 
     if (state.liveVault !== "new" && !liveVaults.some((v) => String(v.id) === String(state.liveVault))) {
       state.liveVault = "new";
@@ -1471,8 +1510,8 @@ Model    : ${sampleModel}
       <label class="opt">
         <input type="radio" name="liveVault" value="new" ${state.liveVault === "new" ? "checked" : ""} />
         <span class="box" aria-hidden="true"></span>
-        <span class="txt">Yeni anahtar gir</span>
-        <span class="end">${liveVaults.length ? `${liveVaults.length} kayıtlı` : ""}</span>
+        <span class="txt">${escapeHtml(t("drawer.vaultNewKey"))}</span>
+        <span class="end">${liveVaults.length ? escapeHtml(t("drawer.vaultSavedCount", { count: liveVaults.length })) : ""}</span>
       </label>${savedRows}`;
     syncVaultUi();
   }
@@ -1483,7 +1522,7 @@ Model    : ${sampleModel}
     } catch {
       state.vaults = [];
       document.getElementById("vaultList").innerHTML =
-        `<div class="opt"><span class="txt muted">Kasa listesi yüklenemedi</span></div>`;
+        `<div class="opt"><span class="txt muted">${escapeHtml(t("drawer.vaultLoadErr"))}</span></div>`;
       return;
     }
     renderVaults();
@@ -1524,7 +1563,7 @@ Model    : ${sampleModel}
     const btn = e.currentTarget;
     btn.innerHTML = show ? EYE_OFF_ICON : EYE_ICON;
     btn.setAttribute("aria-pressed", String(show));
-    btn.setAttribute("aria-label", show ? "Anahtarı gizle" : "Anahtarı göster");
+    btn.setAttribute("aria-label", show ? t("auth.hideKey") : t("auth.showKey"));
   });
 
   async function resolveMasterKeyId() {
@@ -1536,7 +1575,7 @@ Model    : ${sampleModel}
 
     const input = document.getElementById("liveKey");
     const raw = input.value.trim();
-    if (!raw) throw new Error("Gerçek master anahtar girin veya kayıtlı bir kasa seçin.");
+    if (!raw) throw new Error(t("drawer.vaultNeedLiveKey"));
     const providerId = document.getElementById("liveProvider").value;
     const provider = state.providers.find((p) => p.id === providerId);
     const master = await createMasterKey({
@@ -1569,15 +1608,15 @@ Model    : ${sampleModel}
       tunnelDot.classList.toggle("is-https", isHttps);
       if (tunnelBtn.dataset.copiedLock !== "1") {
         tunnelBtn.title = isHttps
-          ? `Canlı Tünel: ${base} (kopyalamak için tıkla)`
-          : `${base} (kopyalamak için tıkla)`;
+          ? t("nav.tunnelLive", { url: base })
+          : t("nav.proxyCopyTitle", { url: base });
       }
-      tunnelBtn.setAttribute("aria-label", `Proxy adresi: ${base} (kopyalamak için tıkla)`);
+      tunnelBtn.setAttribute("aria-label", t("nav.proxyAddrAria", { url: base }));
     }
 
     const epPill = document.getElementById("quickEndpointBtn");
     if (epPill && epPill.dataset.copiedLock !== "1") {
-      epPill.title = `${base}/v1 adresini kopyala`;
+      epPill.title = t("nav.copyEndpointTitle", { url: base });
     }
   }
 
@@ -1635,10 +1674,10 @@ Model    : ${sampleModel}
     const reqInfo = getResolvedReqLimit();
     const modelsInfo = getResolvedAllowedModels();
     if (!ttlInfo.valid || !budgetInfo.valid || !reqInfo.valid || !modelsInfo.valid) {
-      if (!ttlInfo.valid) errEl.textContent = "Geçerli bir süre girin (1 dk – 30 gün).";
-      else if (!budgetInfo.valid) errEl.textContent = "Geçerli bir kota tutarı girin (> $0).";
-      else if (!reqInfo.valid) errEl.textContent = "Geçerli bir istek limiti girin (1 – 1.000.000).";
-      else errEl.textContent = "En az bir izinli model seçin veya girin.";
+      if (!ttlInfo.valid) errEl.textContent = t("drawer.errTtl");
+      else if (!budgetInfo.valid) errEl.textContent = t("drawer.errBudget");
+      else if (!reqInfo.valid) errEl.textContent = t("drawer.errReqLimit");
+      else errEl.textContent = t("drawer.errModels");
       errEl.hidden = false;
       syncCustomControls();
       return;
@@ -1664,14 +1703,14 @@ Model    : ${sampleModel}
       state.rawKeys.set(created.id, created.api_key);
       saveRawKeys();
       showKeyBanner({
-        title: "Tek Seferlik · Şimdi Kopyala",
+        title: t("banner.oneTime"),
         apiKey: created.api_key,
         allowedModels: created.allowed_models,
       });
       selectKeyInSimulator(created.api_key);
       await refresh();
     } catch (err) {
-      errEl.textContent = err.message || "Anahtar oluşturulamadı.";
+      errEl.textContent = err.message || t("drawer.errCreate");
       errEl.hidden = false;
     } finally {
       state.submitting = false;
@@ -1685,10 +1724,10 @@ Model    : ${sampleModel}
     const btn = e.currentTarget;
     const ok = await copyText(snippet);
     clearTimeout(btn._copyTimer);
-    btn.textContent = ok ? "Kopyalandı ✓" : "Hata";
+    btn.textContent = ok ? t("banner.copied") : t("banner.copyErr");
     btn.classList.toggle("is-copied", ok);
     btn._copyTimer = setTimeout(() => {
-      btn.textContent = "Kopyala";
+      btn.textContent = t("banner.copy");
       btn.classList.remove("is-copied");
     }, 1500);
   });
@@ -1707,10 +1746,10 @@ Model    : ${sampleModel}
     const ok = await copyText(targetValue);
     if (btn) {
       clearTimeout(btn._copyTimer);
-      btn.textContent = ok ? "Kopyalandı ✓" : "Hata";
+      btn.textContent = ok ? t("banner.copied") : t("banner.copyErr");
       btn.classList.toggle("is-copied", ok);
       btn._copyTimer = setTimeout(() => {
-        btn.textContent = "Kopyala";
+        btn.textContent = t("banner.copy");
         btn.classList.remove("is-copied");
       }, 1500);
     }
@@ -1724,7 +1763,7 @@ Model    : ${sampleModel}
       clearTimeout(tunnelBtnEl._copyTimer);
       tunnelBtnEl.dataset.copiedLock = "1";
       tunnelBtnEl.classList.toggle("is-copied", ok);
-      tunnelBtnEl.title = ok ? `Kopyalandı: ${base}` : "Kopyalanamadı";
+      tunnelBtnEl.title = ok ? t("nav.copiedUrl", { url: base }) : t("nav.copyFailed");
       tunnelBtnEl._copyTimer = setTimeout(() => {
         delete tunnelBtnEl.dataset.copiedLock;
         tunnelBtnEl.classList.remove("is-copied");
@@ -1742,11 +1781,11 @@ Model    : ${sampleModel}
       clearTimeout(quickEpBtn._copyTimer);
       quickEpBtn.dataset.copiedLock = "1";
       quickEpBtn.classList.toggle("is-copied", ok);
-      quickEpText.textContent = ok ? "Kopyalandı" : "Hata";
+      quickEpText.textContent = ok ? t("nav.copied") : t("nav.copyError");
       quickEpBtn._copyTimer = setTimeout(() => {
         delete quickEpBtn.dataset.copiedLock;
         quickEpBtn.classList.remove("is-copied");
-        quickEpText.textContent = "Endpoint";
+        quickEpText.textContent = t("nav.endpoint");
         syncPublicUrlUI();
       }, 1500);
     });
@@ -1771,8 +1810,9 @@ Model    : ${sampleModel}
       tplBtn.disabled = true;
       try {
         const mockVault = state.vaults.find(isMockVault);
+        const tplName = t(tpl.nameKey);
         const created = await createKey({
-          name: tpl.name,
+          name: tplName,
           budget_limit_usd: tpl.budget,
           ttl_minutes: tpl.ttl,
           max_requests: tpl.maxRequests ?? null,
@@ -1782,7 +1822,7 @@ Model    : ${sampleModel}
         state.rawKeys.set(created.id, created.api_key);
         saveRawKeys();
         showKeyBanner({
-          title: `${tpl.name} · Şimdi Kopyala`,
+          title: t("banner.tplTitle", { name: tplName }),
           apiKey: created.api_key,
           allowedModels: created.allowed_models,
         });
@@ -1816,8 +1856,8 @@ Model    : ${sampleModel}
         const raw = rawKeyFor(row);
         showKeyBanner({
           title: raw
-            ? `BYOK Yapılandırması · #${String(row.id).padStart(3, "0")}`
-            : `BYOK Yapılandırması · Anahtar Gizli (${row.key_preview})`,
+            ? t("banner.byokTitle", { id: String(row.id).padStart(3, "0") })
+            : t("banner.byokMaskedTitle", { preview: row.key_preview }),
           apiKey: raw || "",
           allowedModels: row.allowed_models,
         });
@@ -1952,18 +1992,18 @@ Model    : ${sampleModel}
   exportCsvBtn?.addEventListener("click", async () => {
     if (exportCsvBtn.disabled) return;
     exportCsvBtn.disabled = true;
-    if (exportCsvLabel) exportCsvLabel.textContent = "İndiriliyor…";
+    if (exportCsvLabel) exportCsvLabel.textContent = t("proj.csvBusy");
     try {
       await downloadLogsCsv();
-      if (exportCsvLabel) exportCsvLabel.textContent = "İndirildi ✓";
+      if (exportCsvLabel) exportCsvLabel.textContent = t("proj.csvDone");
       setTimeout(() => {
-        if (exportCsvLabel) exportCsvLabel.textContent = "CSV İndir";
+        if (exportCsvLabel) exportCsvLabel.textContent = t("proj.csvBtn");
       }, 1500);
     } catch (err) {
       console.error("CSV export failed:", err);
-      if (exportCsvLabel) exportCsvLabel.textContent = "Hata";
+      if (exportCsvLabel) exportCsvLabel.textContent = t("proj.csvError");
       setTimeout(() => {
-        if (exportCsvLabel) exportCsvLabel.textContent = "CSV İndir";
+        if (exportCsvLabel) exportCsvLabel.textContent = t("proj.csvBtn");
       }, 1500);
     } finally {
       exportCsvBtn.disabled = false;
@@ -2025,7 +2065,7 @@ Model    : ${sampleModel}
     secretInput.type = show ? "text" : "password";
     secretEyeBtn.innerHTML = show ? EYE_OFF_ICON : EYE_ICON;
     secretEyeBtn.setAttribute("aria-pressed", String(show));
-    secretEyeBtn.setAttribute("aria-label", show ? "Anahtarı gizle" : "Anahtarı göster");
+    secretEyeBtn.setAttribute("aria-label", show ? t("auth.hideKey") : t("auth.showKey"));
   });
 
   authForm?.addEventListener("submit", async (e) => {
@@ -2046,18 +2086,18 @@ Model    : ${sampleModel}
       if (secretEyeBtn) {
         secretEyeBtn.innerHTML = EYE_ICON;
         secretEyeBtn.setAttribute("aria-pressed", "false");
-        secretEyeBtn.setAttribute("aria-label", "Anahtarı göster");
+        secretEyeBtn.setAttribute("aria-label", t("auth.showKey"));
       }
       const me = await fetchAdminMe();
       await enterAuthenticatedState(me);
     } catch (err) {
       if (authErrorEl) {
         if (err?.status === 401) {
-          authErrorEl.textContent = "Geçersiz admin anahtarı.";
+          authErrorEl.textContent = t("auth.invalidSecret");
         } else if (err?.status === 429) {
-          authErrorEl.textContent = `Çok fazla başarısız deneme. ${err.retryAfter || 60} sn sonra tekrar deneyin.`;
+          authErrorEl.textContent = t("auth.rateLimited", { sec: err.retryAfter || 60 });
         } else {
-          authErrorEl.textContent = err?.message || "Giriş başarısız.";
+          authErrorEl.textContent = err?.message || t("auth.loginFailed");
         }
         authErrorEl.hidden = false;
       }
@@ -2073,17 +2113,36 @@ Model    : ${sampleModel}
   logoutBtn?.addEventListener("click", async () => {
     await adminLogout().catch(() => {});
     clearRawKeys();
-    enterLoggedOutState("Oturum kapatıldı.");
+    enterLoggedOutState(t("auth.loggedOut"));
   });
 
   window.addEventListener("burner:unauthorized", () => {
     if (state.authenticated) {
-      enterLoggedOutState("Oturumunuz sona erdi. Lütfen tekrar giriş yapın.");
+      enterLoggedOutState(t("auth.sessionExpired"));
     } else if (document.body.dataset.auth !== "locked") {
       enterLoggedOutState();
     }
   });
 
+  window.addEventListener("burner:lang-change", () => {
+    applyStaticI18n(root);
+    applyStaticI18n(document.getElementById("drawer-root"));
+    rowSigs.clear();
+    state.logsSig = "";
+    syncLogPauseUi();
+    syncPublicUrlUI();
+    renderKpis();
+    renderProjects();
+    renderKeys();
+    renderLogs();
+    renderVaults();
+    syncCustomControls();
+    syncRevokeAllBtn();
+    renderConfigSnippet();
+  });
+
+  applyStaticI18n(root);
+  applyStaticI18n(document.getElementById("drawer-root"));
   syncPublicUrlUI();
   try {
     const me = await fetchAdminMe();
