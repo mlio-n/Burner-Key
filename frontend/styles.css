@@ -1951,6 +1951,104 @@ tr.is-dead .k-name-text {
   font-size: 12.5px;
 }
 
+/* ---------- Model Allowlist & BYOK Config Snippets ---------- */
+
+.custom-unit-label {
+  padding: 0 10px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  border-left: 1px solid var(--border);
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  background: var(--surface);
+}
+
+.model-scope-pane {
+  margin-top: 8px;
+  display: grid;
+  gap: 8px;
+}
+
+.model-checks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+  max-height: 148px;
+  overflow: auto;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.model-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+  overflow: hidden;
+}
+
+.model-check:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.model-check input {
+  accent-color: var(--magenta);
+  flex: none;
+}
+
+.model-check span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-tag {
+  font-size: 11px;
+  color: var(--magenta);
+}
+
+.config-box {
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  padding: 10px 12px;
+  display: grid;
+  gap: 8px;
+}
+
+.config-tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.config-tabs {
+  flex-wrap: wrap;
+}
+
+.config-snippet {
+  margin: 0;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #0c0c0e;
+  color: #f4f4f5;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow: auto;
+  max-height: 180px;
+  white-space: pre;
+}
+
 /* ---------- Auth Gate ---------- */
 
 body[data-auth="checking"] #workspace,

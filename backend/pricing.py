@@ -194,3 +194,44 @@ def calculate_cost(model: str, input_tokens: int, output_tokens: int) -> float:
         max(0, output_tokens) / 1_000_000.0
     ) * out_per_1m
     return round(cost, 6)
+
+
+IMAGE_PRICING_PER_IMAGE: dict[str, float] = {
+    "dall-e-3": 0.04,
+    "dall-e-2": 0.02,
+    "gpt-image-1": 0.04,
+    "flux-1.1-pro": 0.04,
+    "flux-schnell": 0.003,
+}
+DEFAULT_IMAGE_PRICE_USD: float = 0.04
+
+
+def calculate_image_cost(
+    model: str,
+    count: int = 1,
+    quality: str | None = None,
+    size: str | None = None,
+) -> float:
+    """Calculate USD cost for an image generation request."""
+    lowered = (model or "").strip().lower()
+    per_image = IMAGE_PRICING_PER_IMAGE.get(lowered)
+    if per_image is None:
+        if "dall-e-3" in lowered:
+            per_image = 0.04
+        elif "dall-e-2" in lowered:
+            per_image = 0.02
+        elif "gpt-image" in lowered:
+            per_image = 0.04
+        elif "schnell" in lowered:
+            per_image = 0.003
+        else:
+            per_image = DEFAULT_IMAGE_PRICE_USD
+    if "dall-e-3" in lowered:
+        q = (quality or "").strip().lower()
+        s = (size or "").strip().lower()
+        is_wide = s in ("1792x1024", "1024x1792")
+        if q == "hd":
+            per_image = 0.12 if is_wide else 0.08
+        elif is_wide:
+            per_image = 0.08
+    return round(max(1, int(count)) * per_image, 6)

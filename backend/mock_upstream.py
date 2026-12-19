@@ -169,6 +169,32 @@ async def mock_openai_chat_completions(request: Request) -> Response:
     )
 
 
+@app.post("/v1/images/generations")
+async def mock_openai_images_generations(request: Request) -> JSONResponse:
+    """Return a deterministic OpenAI-compatible image generation response."""
+    body: dict[str, Any] = await request.json()
+    prompt = str(body.get("prompt") or "").strip()
+    try:
+        raw_n = int(body.get("n") or 1)
+    except (TypeError, ValueError):
+        raw_n = 1
+    count = max(1, min(4, raw_n))
+    revised = prompt[:100]
+    return JSONResponse(
+        status_code=200,
+        content={
+            "created": int(time.time()),
+            "data": [
+                {
+                    "url": "https://mock.burner.local/generated.png",
+                    "revised_prompt": revised,
+                }
+                for _ in range(count)
+            ],
+        },
+    )
+
+
 if __name__ == "__main__":
     import uvicorn
 

@@ -11,7 +11,10 @@
 - **Gerçek SSE Passthrough:** `/v1/chat/completions` için `stream: true` isteklerini tamponlamadan anlık aktarır, akış sırasında `Kill Switch` / TTL dolumunu izler ve `stream_options.include_usage` ile maliyet hesaplar.
 - **Fernet Şifreli Master Key Kasası:** Gerçek sağlayıcı anahtarlarınız `BURNER_ENCRYPTION_KEY` ile şifrelenerek SQLite'ta saklanır, istemcilere asla gönderilmez.
 - **Admin Kimlik Doğrulama:** Tüm `/admin/*` uçları `BURNER_ADMIN_SECRET` tabanlı `HttpOnly` + `SameSite=Lax` oturum çerezi (arayüzden giriş) veya `Authorization: Bearer` başlığı ile korunur; IP bazlı login rate-limiting ve CSRF origin kontrolü içerir.
-- **SDK Dostu HTTP `402` Bütçe Limiti:** Bütçe aşıldığında `429` yerine **`402 Payment Required` (`budget_exceeded`)** döner; böylece OpenAI/JS SDK'ları otomatik retry döngüsüne girmez.
+- **SDK Dostu HTTP `402` Bütçe & İstek Limiti:** Bütçe veya anahtar başına `max_requests` limiti dolduğunda `429` yerine **`402 Payment Required`** (`budget_exceeded` / `request_limit_exceeded`) döner; böylece OpenAI/JS SDK'ları otomatik retry döngüsüne girmez.
+- **Gerçek `usage.cost` & Görsel Endpoint Desteği:** Upstream yanıtında `usage.cost` (ör. OpenRouter) varsa token tahmini yerine doğrudan bu gerçek maliyet düşülür. `/v1/images/generations` ucu da bütçe/istek kalkanı altında passthrough olarak çalışır.
+- **SHA-256 Hash'li Burner Key Güvenliği:** Veritabanında `burner_keys.api_key` düz metin yerine SHA-256 hash olarak saklanır (eski düz metin satırları açılışta otomatik ve idempotent olarak hash'lenir). Tarayıcıda ham anahtarlar `localStorage` yerine `sessionStorage`'da tutulur ve çıkışta silinir.
+- **Hazır BYOK Konfigürasyon & Model Allowlist:** Kontrol panelinde `allowed_models` seçici ve yeni anahtar için tek tıkla kopyalanabilir `Cursor / Cline`, `Python`, `OpenRouter / JS`, `curl` sekmeleri yer alır.
 - **Sansürlenmiş Hata & Canlı Log Görünürlüğü:** Upstream `4xx/5xx`, timeout ve ağ hataları iç URL veya anahtar sızdırmadan istemciye döndürülür ve anında `request_logs` tablosuna (canlı panele) kaydedilir.
 - **Build Adımı Olmayan Arayüz:** Koyu tema öncelikli Vanilla JS + CSS kontrol paneli ve gömülü `/v1/chat/completions` simülatörü.
 
@@ -167,6 +170,7 @@ curl -X POST http://127.0.0.1:8000/admin/keys \
     "master_key_id": 1,
     "budget_limit_usd": 0.25,
     "ttl_minutes": 60,
+    "max_requests": 100,
     "allowed_models": ["openai/gpt-4o-mini", "anthropic/claude-3.5-sonnet"]
   }'
 ```
@@ -225,7 +229,7 @@ Tüm API ve proxy hataları aynı sansürlenmiş JSON zarfını döner:
 | :--- | :--- | :--- |
 | `400` | `invalid_request_error` / `unsupported_stream` / `bad_request` | Geçersiz istek veya desteklenmeyen streaming uç noktası |
 | `401` | `authentication_error` | Eksik/geçersiz/yakılmış (`revoked`) veya süresi dolmuş (`expired`) anahtar |
-| `402` | `budget_exceeded` | Burner Key bütçe limiti aşıldı (SDK retry fırtınasını önlemek için `429` yerine `402`) |
+| `402` | `budget_exceeded` / `request_limit_exceeded` | Burner Key bütçe veya `max_requests` istek limiti doldu (SDK retry fırtınasını önlemek için `429` yerine `402`) |
 | `403` | `permission_error` / `forbidden` | Model bu anahtar için izinli değil veya CSRF origin reddedildi |
 | `404` | `model_not_found` / `not_found` | İstenen model veya kaynak bulunamadı |
 | `429` | `upstream_rate_limit` / `rate_limit_exceeded` | Upstream sağlayıcı hız limiti veya çok fazla başarısız admin login denemesi |
@@ -251,7 +255,8 @@ Tüm API ve proxy hataları aynı sansürlenmiş JSON zarfını döner:
 | `POST /admin/keys/{id}/revoke` | Admin | **Kill Switch:** Anahtarı anında yakar |
 | `GET /admin/logs` | Admin | Başarılı istekler, `401/402/403` engellemeler ve upstream hata logları |
 | `GET /v1/models` | Burner Key | Anahtarın izinli model listesi |
-| `POST /v1/chat/completions` | Burner Key | OpenAI uyumlu proxy (gerçek SSE passthrough destekli) |
+| `POST /v1/chat/completions` | Burner Key | OpenAI uyumlu proxy (gerçek SSE passthrough + `usage.cost` takibi) |
+| `POST /v1/images/generations` | Burner Key | OpenAI uyumlu görsel üretimi passthrough (bütçe, `usage.cost` ve görsel fiyatı takibi) |
 | `POST /v1/messages` | Burner Key | Deneysel Anthropic uyumlu non-streaming proxy |
 
 ---

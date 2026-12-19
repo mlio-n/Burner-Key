@@ -13,6 +13,7 @@ import {
   fetchKeys,
   fetchLogs,
   fetchMasterKeys,
+  fetchModels,
   fetchProviders,
   revokeKey,
 } from "./api.js";
@@ -24,15 +25,23 @@ const PLAY_ICON = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" a
 const CLEAR_ICON = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3.25c0-.41.34-.75.75-.75h2.5c.41 0 .75.34.75.75V4.5m1.5 0-.6 7.6a1.25 1.25 0 0 1-1.25 1.15H6.35a1.25 1.25 0 0 1-1.25-1.15L4.5 4.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 const KEY_TEMPLATES = {
-  quick: { name: "Hızlı Test", budget: 0.05, ttl: 15 },
-  cursor: { name: "Cursor", budget: 2.0, ttl: 120 },
+  quick: { name: "Hızlı Test", budget: 0.05, ttl: 15, maxRequests: 10 },
+  cursor: { name: "Cursor", budget: 2.0, ttl: 120, maxRequests: 200 },
 };
 
 // Providers offered in "Gerçek" mode (mock has its own tab; custom needs a base URL).
 const LIVE_EXCLUDED = new Set(["mock", "custom"]);
 
-// Every burner key may call any model; the backend treats "*" as a wildcard in check_key().
+// Every burner key may call any model by default; backend treats "*" as a wildcard.
 const ALL_MODELS = ["*"];
+
+const REQ_LIMIT_OPTIONS = [
+  ["Sınırsız", "unlimited"],
+  ["10", 10],
+  ["50", 50],
+  ["200", 200],
+  ["Özel", "custom"],
+];
 
 const TTL_OPTIONS = [
   ["15m", 15],
@@ -66,6 +75,12 @@ const state = {
   ttlUnit: "min",
   budget: 0.005,
   budgetCustom: false,
+  reqLimit: "unlimited",
+  reqLimitCustom: false,
+  modelScope: "all",
+  availableModels: [],
+  configTab: "cursor",
+  configSampleModel: "gpt-4o-mini",
   submitting: false,
   filter: "active",
   keys: [],
@@ -80,7 +95,7 @@ const state = {
   revokeAllTimer: null,
   revokingAll: false,
   logsSig: "",
-  // id -> raw key, persisted in localStorage (see loadRawKeys); filled in initDashboard.
+  // id -> raw key, persisted in sessionStorage (see loadRawKeys); filled in initDashboard.
   rawKeys: new Map(),
   // Current value of the simulator's X-API-Key field (sent by simulator.js via burner:sim-key).
   simKey: "",
@@ -122,8 +137,8 @@ function switchToSimulatorIfDashboard() {
 
 /* ---------- Full (raw) keys ----------
    The backend returns the raw key only once (POST /admin/keys) and masks it in GET /admin/keys.
-   We keep raw keys in localStorage by key id so they survive the 2s polling and page reloads,
-   and only trust a stored key if it still matches the row's masked preview (e.g. after a DB reset). */
+   We keep raw keys in sessionStorage by key id so they survive the 2s polling within this tab
+   without persisting across browser sessions, and drop any legacy localStorage copy. */
 
 const RAW_KEYS_STORAGE = "burner:rawKeys";
 
@@ -136,7 +151,12 @@ function maskKey(raw) {
 
 function loadRawKeys() {
   try {
-    const obj = JSON.parse(localStorage.getItem(RAW_KEYS_STORAGE) || "{}");
+    localStorage.removeItem(RAW_KEYS_STORAGE);
+  } catch {
+    // ignore storage errors
+  }
+  try {
+    const obj = JSON.parse(sessionStorage.getItem(RAW_KEYS_STORAGE) || "{}");
     return new Map(Object.entries(obj).map(([id, raw]) => [Number(id), String(raw)]));
   } catch {
     return new Map();
@@ -145,9 +165,19 @@ function loadRawKeys() {
 
 function saveRawKeys() {
   try {
-    localStorage.setItem(RAW_KEYS_STORAGE, JSON.stringify(Object.fromEntries(state.rawKeys)));
+    sessionStorage.setItem(RAW_KEYS_STORAGE, JSON.stringify(Object.fromEntries(state.rawKeys)));
   } catch {
     // storage unavailable: keys still work for this page session
+  }
+}
+
+function clearRawKeys() {
+  state.rawKeys.clear();
+  try {
+    sessionStorage.removeItem(RAW_KEYS_STORAGE);
+    localStorage.removeItem(RAW_KEYS_STORAGE);
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -456,6 +486,45 @@ function renderDrawer() {
           </div>
         </div>
 
+        <div class="field">
+          <div class="label"><span>İstek Limiti</span><b id="reqLimitReadout"></b></div>
+          <div id="reqLimitSeg" class="seg full compact" role="group" aria-label="İstek limiti">
+            ${segButtons(REQ_LIMIT_OPTIONS, state.reqLimitCustom ? "custom" : state.reqLimit)}
+          </div>
+          <div id="reqLimitCustomRow" class="custom-row" hidden>
+            <input
+              id="reqLimitCustomVal"
+              class="custom-num mono"
+              type="number"
+              min="1"
+              max="1000000"
+              step="1"
+              value="25"
+              inputmode="numeric"
+              aria-label="Özel istek limiti"
+            />
+            <span class="custom-unit-label">istek</span>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label"><span>İzinli Modeller</span><b id="modelScopeReadout"></b></div>
+          <div id="modelScopeSeg" class="seg full" role="group" aria-label="İzinli modeller">
+            <button type="button" data-val="all" aria-pressed="true">Tüm Modeller (*)</button>
+            <button type="button" data-val="custom" aria-pressed="false">Seçili</button>
+          </div>
+          <div id="modelScopePane" class="model-scope-pane" hidden>
+            <div id="modelCheckList" class="model-checks"></div>
+            <input
+              id="customModelsInput"
+              class="input mono"
+              type="text"
+              placeholder="Özel modeller: openai/gpt-4o-mini, dall-e-3"
+              aria-label="Virgülle ayrılmış ek model adları"
+            />
+          </div>
+        </div>
+
         <p id="formError" class="form-error" hidden></p>
 
         <button id="createKeyBtn" type="submit" class="btn-primary btn-block">
@@ -465,7 +534,7 @@ function renderDrawer() {
 
         <section id="newKeyBanner" class="reveal" hidden>
           <div class="reveal-head">
-            <span>Tek Seferlik · Şimdi Kopyala</span>
+            <span id="revealHeadTitle">Tek Seferlik · Şimdi Kopyala</span>
             <button id="closeBannerBtn" class="reveal-close" type="button" aria-label="Kapat">×</button>
           </div>
           <div class="reveal-rows">
@@ -483,13 +552,18 @@ function renderDrawer() {
                 <button class="reveal-copy" type="button" data-copy-kind="base">Kopyala</button>
               </div>
             </div>
-            <div class="reveal-row">
-              <div class="reveal-meta"><span lang="en">Endpoint</span><span class="muted">BetterGPT vb.</span></div>
-              <div class="reveal-line">
-                <code id="revealEndpointVal" class="reveal-code" title="Kopyalamak için tıkla"></code>
-                <button class="reveal-copy" type="button" data-copy-kind="endpoint">Kopyala</button>
+          </div>
+          <div class="config-box">
+            <div class="config-tabs-bar">
+              <div id="configTabs" class="seg seg-xs config-tabs" role="group" aria-label="BYOK konfigürasyon formatı">
+                <button type="button" data-val="cursor" aria-pressed="true">Cursor / Cline</button>
+                <button type="button" data-val="python" aria-pressed="false">Python</button>
+                <button type="button" data-val="js" aria-pressed="false">OpenRouter / JS</button>
+                <button type="button" data-val="curl" aria-pressed="false">curl</button>
               </div>
+              <button id="copyConfigSnippetBtn" class="reveal-copy" type="button">Kopyala</button>
             </div>
+            <pre id="configSnippet" class="config-snippet mono"></pre>
           </div>
           <div class="reveal-footer">
             <button id="sendToSimBtn" type="button" class="btn-secondary">Simülatöre Aktar →</button>
@@ -538,19 +612,66 @@ function getResolvedBudget() {
   return { valid: true, budget: val, readout: formatUsdReadout(val) };
 }
 
+function getResolvedReqLimit() {
+  if (!state.reqLimitCustom) {
+    if (state.reqLimit === "unlimited") {
+      return { valid: true, maxRequests: null, readout: "Sınırsız" };
+    }
+    const n = Number(state.reqLimit);
+    return { valid: true, maxRequests: n, readout: `${n} istek` };
+  }
+  const input = document.getElementById("reqLimitCustomVal");
+  const raw = input ? input.value.trim() : "";
+  if (!raw) {
+    return { valid: false, maxRequests: null, readout: "Adet girin" };
+  }
+  const val = Number(raw);
+  if (!Number.isFinite(val) || !Number.isInteger(val) || val < 1 || val > 1_000_000) {
+    return { valid: false, maxRequests: null, readout: "1–1.000.000" };
+  }
+  return { valid: true, maxRequests: val, readout: `${val} istek` };
+}
+
+function getResolvedAllowedModels() {
+  if (state.modelScope === "all") {
+    return { valid: true, models: ALL_MODELS, readout: "Tümü (*)" };
+  }
+  const checked = Array.from(document.querySelectorAll('input[name="allowedModel"]:checked')).map(
+    (el) => el.value.trim()
+  );
+  const extraRaw = document.getElementById("customModelsInput")?.value || "";
+  const extra = extraRaw
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
+  const unique = Array.from(new Set([...checked, ...extra].filter(Boolean)));
+  if (!unique.length) {
+    return { valid: false, models: [], readout: "En az 1 model" };
+  }
+  return { valid: true, models: unique, readout: `${unique.length} model` };
+}
+
 function syncCustomControls() {
   const ttlRow = document.getElementById("ttlCustomRow");
   const quotaRow = document.getElementById("quotaCustomRow");
+  const reqRow = document.getElementById("reqLimitCustomRow");
+  const modelPane = document.getElementById("modelScopePane");
   const ttlReadout = document.getElementById("ttlReadout");
   const quotaReadout = document.getElementById("quotaReadout");
+  const reqReadout = document.getElementById("reqLimitReadout");
+  const modelReadout = document.getElementById("modelScopeReadout");
   const btn = document.getElementById("createKeyBtn");
   if (!ttlRow || !quotaRow || !ttlReadout || !quotaReadout || !btn) return;
 
   ttlRow.hidden = !state.ttlCustom;
   quotaRow.hidden = !state.budgetCustom;
+  if (reqRow) reqRow.hidden = !state.reqLimitCustom;
+  if (modelPane) modelPane.hidden = state.modelScope !== "custom";
 
   const ttlInfo = getResolvedTtl();
   const budgetInfo = getResolvedBudget();
+  const reqInfo = getResolvedReqLimit();
+  const modelsInfo = getResolvedAllowedModels();
 
   ttlReadout.textContent = ttlInfo.readout;
   ttlReadout.classList.toggle("is-invalid", !ttlInfo.valid);
@@ -560,7 +681,23 @@ function syncCustomControls() {
   quotaReadout.classList.toggle("is-invalid", !budgetInfo.valid);
   quotaRow.classList.toggle("is-invalid", state.budgetCustom && !budgetInfo.valid);
 
-  btn.disabled = state.submitting || !ttlInfo.valid || !budgetInfo.valid;
+  if (reqReadout && reqRow) {
+    reqReadout.textContent = reqInfo.readout;
+    reqReadout.classList.toggle("is-invalid", !reqInfo.valid);
+    reqRow.classList.toggle("is-invalid", state.reqLimitCustom && !reqInfo.valid);
+  }
+
+  if (modelReadout) {
+    modelReadout.textContent = modelsInfo.readout;
+    modelReadout.classList.toggle("is-invalid", !modelsInfo.valid);
+  }
+
+  btn.disabled =
+    state.submitting ||
+    !ttlInfo.valid ||
+    !budgetInfo.valid ||
+    !reqInfo.valid ||
+    !modelsInfo.valid;
   btn.classList.toggle("is-busy", state.submitting);
 }
 
@@ -587,6 +724,7 @@ function statusCell(k) {
     revoked: ["st st-burned", "Yakıldı"],
     expired: ["st st-dead", "Süresi Doldu"],
     budget_exceeded: ["st st-quota", "Kota Doldu"],
+    request_limit_exceeded: ["st st-quota", "İstek Doldu"],
   };
   const [cls, label] = map[k.status] || ["st st-dead", String(k.status)];
   return `<span class="${cls}">${escapeHtml(label)}</span>`;
@@ -612,12 +750,17 @@ function testButton(k) {
   if (k.status !== "active") return "";
   const raw = rawKeyFor(k);
   if (!raw) {
-    return `<button class="mini is-off" type="button" aria-disabled="true" title="Tam anahtar bu tarayıcıda kayıtlı değil">Test →</button>`;
+    return `<button class="mini is-off" type="button" aria-disabled="true" title="Tam anahtar bu oturumda kayıtlı değil">Test →</button>`;
   }
   if (state.simKey === raw) {
     return `<button class="mini is-loaded" type="button" aria-disabled="true" title="Bu anahtar simülatörde yüklü">Yüklü ✓</button>`;
   }
   return `<button class="mini" type="button" data-test-id="${k.id}" title="Anahtarı simülatöre aktar">Test →</button>`;
+}
+
+function byokButton(k) {
+  if (k.status !== "active") return "";
+  return `<button class="mini" type="button" data-config-id="${k.id}" title="BYOK yapılandırma örneklerini göster">BYOK</button>`;
 }
 
 function rowHtml(k) {
@@ -628,6 +771,13 @@ function rowHtml(k) {
   if (spent > 0 && on === 0) on = 1;
   const cells = Array.from({ length: METER_CELLS }, (_, i) => `<i class="${i < on ? "on" : ""}"></i>`).join("");
   const provider = k.provider ? ` · ${escapeHtml(String(k.provider))}` : "";
+  const models = Array.isArray(k.allowed_models) ? k.allowed_models : ["*"];
+  const isRestricted = models.length > 0 && !models.includes("*");
+  const modelTag = isRestricted
+    ? ` <span class="model-tag" title="${escapeHtml(models.join(", "))}">· ${models.length} model</span>`
+    : "";
+  const reqCount = Number(k.request_count) || 0;
+  const reqLimit = k.max_requests ? ` / ${Number(k.max_requests)}` : "";
   const expiryTitle = formatExpiryTooltip(k.expires_at);
 
   return `
@@ -638,15 +788,15 @@ function rowHtml(k) {
       )}</span><span class="k-name-text">${escapeHtml(k.name)}</span></div>
       <div class="sub"><button type="button" class="kpreview mono${rawKeyFor(k) ? "" : " is-masked"}" data-key-id="${
         k.id
-      }" aria-label="Tam anahtarı göster ve kopyala">${escapeHtml(k.key_preview)}</button><span class="provider-tag">${provider}</span></div>
+      }" aria-label="Tam anahtarı göster ve kopyala">${escapeHtml(k.key_preview)}</button><span class="provider-tag">${provider}</span>${modelTag}</div>
     </td>
     <td class="nowrap">
       <div class="meter ${pct >= 80 ? "hot" : ""}" title="%${pct.toFixed(1)}">${cells}</div>
       <div class="sub mono">$${spent.toFixed(4)} / $${budget.toFixed(4)}</div>
-      <div class="sub num">${Math.round(pct)}% · ${Number(k.request_count) || 0} istek</div>
+      <div class="sub num">${Math.round(pct)}% · ${reqCount}${reqLimit} istek</div>
     </td>
     <td class="nowrap"${expiryTitle ? ` title="${escapeHtml(expiryTitle)}"` : ""}>${statusCell(k)}</td>
-    <td class="r nowrap"><div class="row-actions">${testButton(k)}${burnButton(k)}</div></td>
+    <td class="r nowrap"><div class="row-actions">${byokButton(k)}${testButton(k)}${burnButton(k)}</div></td>
   `;
 }
 
@@ -683,7 +833,7 @@ function setKeyPopContent(el, copied = false) {
     ? "✓ Kopyalandı"
     : raw
       ? "Kopyalamak için tıkla"
-      : "Tam anahtar bu tarayıcıda kayıtlı değil";
+      : "Tam anahtar bu oturumda kayıtlı değil";
 }
 
 function positionKeyPop(el) {
@@ -802,8 +952,8 @@ function renderKeys() {
         : `<div class="empty-box">
              <p class="empty-msg">Henüz anahtar yok. Hazır şablonla tek tıkla oluşturun veya <button type="button" class="link-btn" data-open-drawer>özel anahtar üretin</button>.</p>
              <div class="empty-templates">
-               <button type="button" class="tpl-btn" data-template="quick">Hızlı Test · <span class="mono">$0.05 / 15dk</span></button>
-               <button type="button" class="tpl-btn" data-template="cursor">Cursor · <span class="mono">$2.00 / 2sa</span></button>
+               <button type="button" class="tpl-btn" data-template="quick">Hızlı Test · <span class="mono">$0.05 / 15dk / 10 istek</span></button>
+               <button type="button" class="tpl-btn" data-template="cursor">Cursor · <span class="mono">$2.00 / 2sa / 200 istek</span></button>
              </div>
            </div>`
     }</td></tr>`;
@@ -985,6 +1135,27 @@ export async function initDashboard() {
       syncCustomControls();
     }
   });
+  bindSeg("reqLimitSeg", (v) => {
+    if (v === "custom") {
+      state.reqLimitCustom = true;
+      syncCustomControls();
+      const input = document.getElementById("reqLimitCustomVal");
+      input?.focus();
+      input?.select();
+    } else {
+      state.reqLimitCustom = false;
+      state.reqLimit = v === "unlimited" ? "unlimited" : Number(v);
+      syncCustomControls();
+    }
+  });
+  bindSeg("modelScopeSeg", (v) => {
+    state.modelScope = v;
+    syncCustomControls();
+  });
+  bindSeg("configTabs", (v) => {
+    state.configTab = v;
+    renderConfigSnippet();
+  });
   bindSeg("keyFilter", (v) => {
     state.filter = v;
     renderKeys();
@@ -1046,12 +1217,115 @@ export async function initDashboard() {
     }
   });
 
-  ["ttlCustomVal", "quotaCustomVal"].forEach((id) => {
+  ["ttlCustomVal", "quotaCustomVal", "reqLimitCustomVal", "customModelsInput"].forEach((id) => {
     const el = document.getElementById(id);
     if (!el) return;
     el.addEventListener("input", syncCustomControls);
     el.addEventListener("change", syncCustomControls);
   });
+
+  document.getElementById("modelCheckList")?.addEventListener("change", syncCustomControls);
+
+  function renderModelCheckboxes() {
+    const container = document.getElementById("modelCheckList");
+    if (!container) return;
+    const list = state.availableModels.length
+      ? state.availableModels
+      : ["gpt-4o-mini", "gpt-4o", "claude-haiku-5-5"];
+    container.innerHTML = list
+      .map(
+        (m, idx) => `
+        <label class="model-check">
+          <input type="checkbox" name="allowedModel" value="${escapeHtml(m)}" ${idx === 0 ? "checked" : ""} />
+          <span class="mono">${escapeHtml(m)}</span>
+        </label>`
+      )
+      .join("");
+  }
+
+  async function loadAvailableModels() {
+    try {
+      const models = await fetchModels();
+      if (Array.isArray(models) && models.length) {
+        state.availableModels = models;
+      }
+    } catch {
+      state.availableModels = [];
+    }
+    renderModelCheckboxes();
+    syncCustomControls();
+  }
+
+  function buildConfigSnippet(tab, apiKey, baseUrl, sampleModel) {
+    const key = apiKey || "<BURNER_API_KEY>";
+    const v1 = `${baseUrl}/v1`;
+    if (tab === "python") {
+      return `from openai import OpenAI
+
+client = OpenAI(
+    base_url="${v1}",
+    api_key="${key}",
+)
+resp = client.chat.completions.create(
+    model="${sampleModel}",
+    messages=[{"role": "user", "content": "Merhaba"}],
+    stream=True,
+)`;
+    }
+    if (tab === "js") {
+      return `import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "${v1}",
+  apiKey: "${key}",
+});
+const res = await client.chat.completions.create({
+  model: "${sampleModel}",
+  messages: [{ role: "user", content: "Merhaba" }],
+});`;
+    }
+    if (tab === "curl") {
+      return `curl -N ${v1}/chat/completions \\
+  -H "Authorization: Bearer ${key}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"${sampleModel}","stream":true,"messages":[{"role":"user","content":"Merhaba"}]}'`;
+    }
+    return `Base URL : ${v1}
+API Key  : ${key}
+Model    : ${sampleModel}
+
+# Cursor: Settings -> Models -> Override OpenAI Base URL
+# Cline : API Provider -> OpenAI Compatible`;
+  }
+
+  function renderConfigSnippet() {
+    const el = document.getElementById("configSnippet");
+    if (!el) return;
+    el.textContent = buildConfigSnippet(
+      state.configTab,
+      latestCreatedKey,
+      getCleanPublicUrl(),
+      state.configSampleModel || "gpt-4o-mini"
+    );
+  }
+
+  function showKeyBanner({ title, apiKey, allowedModels }) {
+    latestCreatedKey = apiKey || "";
+    const models = Array.isArray(allowedModels) ? allowedModels : ["*"];
+    state.configSampleModel =
+      models.length && !models.includes("*") ? models[0] : "gpt-4o-mini";
+    const headTitle = document.getElementById("revealHeadTitle");
+    if (headTitle) headTitle.textContent = title;
+    const keyValEl = document.getElementById("newKeyValue");
+    if (keyValEl) keyValEl.textContent = latestCreatedKey || "<BURNER_API_KEY>";
+    const copyKeyBtn = document.getElementById("copyNewKeyBtn");
+    if (copyKeyBtn) copyKeyBtn.disabled = !latestCreatedKey;
+    const simBtn = document.getElementById("sendToSimBtn");
+    if (simBtn) simBtn.disabled = !latestCreatedKey;
+    syncPublicUrlUI();
+    renderConfigSnippet();
+    document.getElementById("newKeyBanner").hidden = false;
+  }
 
   /* ----- Vault: Mock | Gerçek ----- */
 
@@ -1219,9 +1493,8 @@ export async function initDashboard() {
     const isHttps = base.startsWith("https://");
 
     const baseEl = document.getElementById("revealBaseUrlVal");
-    const epEl = document.getElementById("revealEndpointVal");
     if (baseEl) baseEl.textContent = `${base}/v1`;
-    if (epEl) epEl.textContent = `${base}/v1/chat/completions`;
+    renderConfigSnippet();
 
     const tunnelBtn = document.getElementById("tunnelStatusBtn");
     const tunnelDot = document.getElementById("tunnelDot");
@@ -1289,10 +1562,13 @@ export async function initDashboard() {
 
     const ttlInfo = getResolvedTtl();
     const budgetInfo = getResolvedBudget();
-    if (!ttlInfo.valid || !budgetInfo.valid) {
-      errEl.textContent = !ttlInfo.valid
-        ? "Geçerli bir süre girin (1 dk – 30 gün)."
-        : "Geçerli bir kota tutarı girin (> $0).";
+    const reqInfo = getResolvedReqLimit();
+    const modelsInfo = getResolvedAllowedModels();
+    if (!ttlInfo.valid || !budgetInfo.valid || !reqInfo.valid || !modelsInfo.valid) {
+      if (!ttlInfo.valid) errEl.textContent = "Geçerli bir süre girin (1 dk – 30 gün).";
+      else if (!budgetInfo.valid) errEl.textContent = "Geçerli bir kota tutarı girin (> $0).";
+      else if (!reqInfo.valid) errEl.textContent = "Geçerli bir istek limiti girin (1 – 1.000.000).";
+      else errEl.textContent = "En az bir izinli model seçin veya girin.";
       errEl.hidden = false;
       syncCustomControls();
       return;
@@ -1306,17 +1582,19 @@ export async function initDashboard() {
         name: document.getElementById("keyName").value.trim() || "Burner Key",
         budget_limit_usd: budgetInfo.budget,
         ttl_minutes: ttlInfo.minutes,
-        allowed_models: ALL_MODELS,
+        max_requests: reqInfo.maxRequests,
+        allowed_models: modelsInfo.models,
         master_key_id: masterKeyId,
       });
 
-      latestCreatedKey = created.api_key;
       state.rawKeys.set(created.id, created.api_key);
       saveRawKeys();
-      document.getElementById("newKeyValue").textContent = latestCreatedKey;
-      syncPublicUrlUI();
-      document.getElementById("newKeyBanner").hidden = false;
-      selectKeyInSimulator(latestCreatedKey);
+      showKeyBanner({
+        title: "Tek Seferlik · Şimdi Kopyala",
+        apiKey: created.api_key,
+        allowedModels: created.allowed_models,
+      });
+      selectKeyInSimulator(created.api_key);
       await refresh();
     } catch (err) {
       errEl.textContent = err.message || "Anahtar oluşturulamadı.";
@@ -1327,6 +1605,20 @@ export async function initDashboard() {
     }
   });
 
+  document.getElementById("copyConfigSnippetBtn")?.addEventListener("click", async (e) => {
+    const snippet = document.getElementById("configSnippet")?.textContent || "";
+    if (!snippet) return;
+    const btn = e.currentTarget;
+    const ok = await copyText(snippet);
+    clearTimeout(btn._copyTimer);
+    btn.textContent = ok ? "Kopyalandı ✓" : "Hata";
+    btn.classList.toggle("is-copied", ok);
+    btn._copyTimer = setTimeout(() => {
+      btn.textContent = "Kopyala";
+      btn.classList.remove("is-copied");
+    }, 1500);
+  });
+
   document.getElementById("newKeyBanner").addEventListener("click", async (e) => {
     const row = e.target.closest(".reveal-row");
     if (!row) return;
@@ -1335,12 +1627,7 @@ export async function initDashboard() {
     const btn = row.querySelector(".reveal-copy");
     const kind = btn?.dataset.copyKind;
     const base = getCleanPublicUrl();
-    const targetValue =
-      kind === "key"
-        ? latestCreatedKey
-        : kind === "base"
-          ? `${base}/v1`
-          : `${base}/v1/chat/completions`;
+    const targetValue = kind === "key" ? latestCreatedKey : `${base}/v1`;
 
     if (!targetValue) return;
     const ok = await copyText(targetValue);
@@ -1414,13 +1701,19 @@ export async function initDashboard() {
           name: tpl.name,
           budget_limit_usd: tpl.budget,
           ttl_minutes: tpl.ttl,
+          max_requests: tpl.maxRequests ?? null,
           allowed_models: ALL_MODELS,
           master_key_id: mockVault ? Number(mockVault.id) : null,
         });
-        latestCreatedKey = created.api_key;
         state.rawKeys.set(created.id, created.api_key);
         saveRawKeys();
-        selectKeyInSimulator(latestCreatedKey);
+        showKeyBanner({
+          title: `${tpl.name} · Şimdi Kopyala`,
+          apiKey: created.api_key,
+          allowedModels: created.allowed_models,
+        });
+        openDrawer();
+        selectKeyInSimulator(created.api_key);
         await refresh();
       } catch (err) {
         console.error("Template key create failed:", err);
@@ -1439,6 +1732,24 @@ export async function initDashboard() {
       const allBtn = document.querySelector('#keyFilter button[data-val="all"]');
       allBtn.click();
       allBtn.focus();
+      return;
+    }
+
+    const configBtn = e.target.closest("button[data-config-id]");
+    if (configBtn) {
+      const row = state.keys.find((k) => k.id === Number(configBtn.dataset.configId));
+      if (row) {
+        const raw = rawKeyFor(row);
+        showKeyBanner({
+          title: raw
+            ? `BYOK Yapılandırması · #${String(row.id).padStart(3, "0")}`
+            : `BYOK Yapılandırması · Anahtar Gizli (${row.key_preview})`,
+          apiKey: raw || "",
+          allowedModels: row.allowed_models,
+        });
+        openDrawer();
+        setTimeout(() => document.getElementById("newKeyBanner")?.scrollIntoView({ behavior: "smooth", block: "nearest" }), 90);
+      }
       return;
     }
 
@@ -1600,7 +1911,7 @@ export async function initDashboard() {
     if (logoutBtn) logoutBtn.hidden = false;
     if (authErrorEl) authErrorEl.hidden = true;
     syncPublicUrlUI();
-    await Promise.all([loadProviders(), loadVaults()]);
+    await Promise.all([loadProviders(), loadVaults(), loadAvailableModels()]);
     await refresh();
     startPolling();
     window.dispatchEvent(new CustomEvent("burner:authenticated"));
@@ -1660,6 +1971,7 @@ export async function initDashboard() {
 
   logoutBtn?.addEventListener("click", async () => {
     await adminLogout().catch(() => {});
+    clearRawKeys();
     enterLoggedOutState("Oturum kapatıldı.");
   });
 

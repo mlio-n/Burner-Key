@@ -798,3 +798,355 @@ def test_sse_mid_stream_error_before_content_logs_502_and_releases_reservation(
     assert log["status_code"] == 502
     assert "timed out" in (log["error_message"] or "").lower()
     assert "internal.local" not in (log["error_message"] or "")
+
+
+@pytest.mark.parametrize("reported_cost", [0.004321, 0.0])
+def test_openrouter_usage_cost_overrides_token_estimate_non_streaming(
+    tmp_path: Path, reported_cost: float
+) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        created = _create_key(client, settings, name="or-cost", allowed_models=["gpt-4o-mini"])
+        raw_key, key_id = created["api_key"], int(created["id"])
+
+    client_up = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-or-1",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "hi"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 50000,
+                        "completion_tokens": 20000,
+                        "total_tokens": 70000,
+                        "cost": reported_cost,
+                    },
+                },
+            )
+        )
+    )
+    status, _, _ = asyncio.run(
+        _run_asgi_request(
+            app,
+            client_up,
+            path="/v1/chat/completions",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            payload={
+                "model": "gpt-4o-mini",
+                "stream": False,
+                "messages": [{"role": "user", "content": "cost test"}],
+            },
+        )
+    )
+    assert status == 200
+    assert _key_row(key_id)["spent_usd"] == pytest.approx(reported_cost, abs=1e-6)
+    assert _latest_log()["cost_usd"] == pytest.approx(reported_cost, abs=1e-6)
+    assert _reservation_count() == 0
+
+
+def test_openrouter_usage_cost_overrides_token_estimate_sse(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        created = _create_key(client, settings, name="or-sse-cost", allowed_models=["gpt-4o-mini"])
+        raw_key, key_id = created["api_key"], int(created["id"])
+
+    async def _producer(emit: Callable[[bytes], Awaitable[None]]) -> None:
+        await emit(_sse_chunk({"content": "streamed answer"}))
+        usage_payload = {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "choices": [],
+            "usage": {"prompt_tokens": 10000, "completion_tokens": 5000, "cost": 0.0025},
+        }
+        await emit(f"data: {json.dumps(usage_payload)}\n\n".encode())
+        await emit(b"data: [DONE]\n\n")
+
+    status, _, _ = asyncio.run(
+        _run_asgi_request(
+            app,
+            _mock_stream_client(_ControlledSSEStream(_producer)),
+            path="/v1/chat/completions",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            payload={
+                "model": "gpt-4o-mini",
+                "stream": True,
+                "messages": [{"role": "user", "content": "sse cost"}],
+            },
+        )
+    )
+    assert status == 200
+    assert _key_row(key_id)["spent_usd"] == pytest.approx(0.0025, abs=1e-6)
+    assert _latest_log()["cost_usd"] == pytest.approx(0.0025, abs=1e-6)
+    assert _reservation_count() == 0
+
+
+def test_images_generations_passthrough_pricing_and_guards(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        created = _create_key(
+            client,
+            settings,
+            name="img-key",
+            allowed_models=["dall-e-3", "gpt-image-1"],
+        )
+        raw_key, key_id = created["api_key"], int(created["id"])
+
+        tiny = client.post(
+            "/admin/keys",
+            headers={"Authorization": f"Bearer {settings.admin_secret}"},
+            json={
+                "name": "img-tiny",
+                "budget_limit_usd": 0.01,
+                "ttl_minutes": 15,
+                "allowed_models": ["dall-e-3"],
+            },
+        ).json()
+        with get_db() as conn:
+            conn.execute("UPDATE burner_keys SET spent_usd = 0.01 WHERE id = ?", (int(tiny["id"]),))
+
+    mock_transport = httpx.ASGITransport(app=mock_upstream.app)
+    status, _, body = asyncio.run(
+        _run_asgi_request(
+            app,
+            httpx.AsyncClient(transport=mock_transport),
+            path="/v1/images/generations",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            payload={"model": "dall-e-3", "prompt": "a neon key", "n": 2},
+        )
+    )
+    assert status == 200
+    assert len(json.loads(body)["data"]) == 2
+    assert _key_row(key_id)["spent_usd"] == pytest.approx(0.08, abs=1e-6)  # 2 * $0.04
+    assert _reservation_count() == 0
+
+    # Explicit usage.cost overrides default per-image pricing
+    override_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={
+                    "created": 1700000000,
+                    "data": [{"url": "https://example.com/1.png"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 20, "cost": 0.0175},
+                },
+            )
+        )
+    )
+    status2, _, _ = asyncio.run(
+        _run_asgi_request(
+            app,
+            override_client,
+            path="/v1/images/generations",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            payload={"model": "gpt-image-1", "prompt": "logo"},
+        )
+    )
+    assert status2 == 200
+    assert _key_row(key_id)["spent_usd"] == pytest.approx(0.0975, abs=1e-6)
+
+    # Disallowed model -> 403
+    denied_status, _, denied_body = asyncio.run(
+        _run_asgi_request(
+            app,
+            httpx.AsyncClient(transport=mock_transport),
+            path="/v1/images/generations",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            payload={"model": "flux-schnell", "prompt": "denied"},
+        )
+    )
+    assert denied_status == 403
+    assert json.loads(denied_body)["error"]["code"] == "permission_error"
+
+    # Budget exceeded -> 402
+    over_status, _, over_body = asyncio.run(
+        _run_asgi_request(
+            app,
+            httpx.AsyncClient(transport=mock_transport),
+            path="/v1/images/generations",
+            headers={"Authorization": f"Bearer {tiny['api_key']}"},
+            payload={"model": "dall-e-3", "prompt": "too broke"},
+        )
+    )
+    assert over_status == 402
+    assert json.loads(over_body)["error"]["code"] == "budget_exceeded"
+
+    # Upstream error logged -> 502
+    fail_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(500, json={"error": {"message": "boom sk-secret"}})
+        )
+    )
+    err_status, _, err_body = asyncio.run(
+        _run_asgi_request(
+            app,
+            fail_client,
+            path="/v1/images/generations",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            payload={"model": "dall-e-3", "prompt": "fail"},
+        )
+    )
+    assert err_status == 502
+    assert "sk-secret" not in err_body
+    log = _latest_log()
+    assert log["status_code"] == 502
+    assert "sk-secret" not in (log["error_message"] or "")
+    assert _reservation_count() == 0
+
+
+def test_max_requests_limit_returns_402_and_updates_status(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+    auth_headers = {"Authorization": f"Bearer {settings.admin_secret}"}
+
+    with TestClient(app) as client:
+        created = client.post(
+            "/admin/keys",
+            headers=auth_headers,
+            json={
+                "name": "two-req-key",
+                "budget_limit_usd": 5.0,
+                "ttl_minutes": 15,
+                "max_requests": 2,
+                "allowed_models": ["gpt-4o-mini"],
+            },
+        ).json()
+        raw_key, key_id = created["api_key"], int(created["id"])
+        assert created["max_requests"] == 2
+
+    mock_transport = httpx.ASGITransport(app=mock_upstream.app)
+    for _ in range(2):
+        ok_status, _, _ = asyncio.run(
+            _run_asgi_request(
+                app,
+                httpx.AsyncClient(transport=mock_transport),
+                path="/v1/chat/completions",
+                headers={"Authorization": f"Bearer {raw_key}"},
+                payload={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "ok"}]},
+            )
+        )
+        assert ok_status == 200
+
+    blocked_status, _, blocked_body = asyncio.run(
+        _run_asgi_request(
+            app,
+            httpx.AsyncClient(transport=mock_transport),
+            path="/v1/chat/completions",
+            headers={"Authorization": f"Bearer {raw_key}"},
+            payload={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "3rd"}]},
+        )
+    )
+    assert blocked_status == 402
+    assert json.loads(blocked_body)["error"]["code"] == "request_limit_exceeded"
+    assert _latest_log()["status_code"] == 402
+
+    with TestClient(app) as client:
+        keys = client.get("/admin/keys", headers=auth_headers).json()
+        match = next(k for k in keys if k["id"] == key_id)
+        assert match["status"] == "request_limit_exceeded"
+        assert match["request_count"] == 2
+        assert match["max_requests"] == 2
+
+    # In-flight reservation counts toward max_requests
+    with TestClient(app) as client:
+        inflight = client.post(
+            "/admin/keys",
+            headers=auth_headers,
+            json={
+                "name": "inflight-req-key",
+                "budget_limit_usd": 5.0,
+                "ttl_minutes": 15,
+                "max_requests": 1,
+                "allowed_models": ["gpt-4o-mini"],
+            },
+        ).json()
+        with get_db() as conn:
+            conn.execute(
+                "INSERT INTO reservations (burner_key_id, amount_usd, created_at) VALUES (?, ?, ?)",
+                (int(inflight["id"]), 0.001, 9999999999.0),
+            )
+        res = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {inflight['api_key']}"},
+            json={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "race"}]},
+        )
+        assert res.status_code == 402
+        assert res.json()["error"]["code"] == "request_limit_exceeded"
+
+
+def test_burner_key_sha256_hashing_and_idempotent_migration(tmp_path: Path) -> None:
+    from keys import hash_burner_key, init_db
+
+    settings = _make_settings(tmp_path)
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        created = _create_key(client, settings, name="hashed-key", allowed_models=["gpt-4o-mini"])
+        raw_key, key_id = created["api_key"], int(created["id"])
+        expected_hash = hash_burner_key(raw_key)
+
+        row = _key_row(key_id)
+        assert row["api_key"] == expected_hash
+        assert row["api_key"] != raw_key
+        assert len(row["api_key"]) == 64
+
+        # Raw key works on /v1/models; raw hash string MUST be rejected
+        assert client.get("/v1/models", headers={"Authorization": f"Bearer {raw_key}"}).status_code == 200
+        assert (
+            client.get("/v1/models", headers={"Authorization": f"Bearer {expected_hash}"}).status_code
+            == 401
+        )
+
+        # Insert legacy plaintext row and verify idempotent migration on repeated init_db()
+        legacy_raw = "brk_live_legacy_plaintext_test_key_1234"
+        future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()  # noqa: UP017
+        with get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO burner_keys (
+                    master_key_id, name, api_key, key_preview, allowed_models,
+                    budget_limit_usd, spent_usd, request_count, expires_at, is_revoked, created_at
+                ) VALUES (1, 'legacy', ?, 'brk_live...1234', '["gpt-4o-mini"]', 1.0, 0.0, 0, ?, 0, ?)
+                """,
+                (legacy_raw, future, future),
+            )
+            legacy_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+        init_db()
+        migrated_hash = _key_row(legacy_id)["api_key"]
+        assert migrated_hash == hash_burner_key(legacy_raw)
+
+        # Second init_db() must NOT double-hash
+        init_db()
+        assert _key_row(legacy_id)["api_key"] == migrated_hash
+
+        # Legacy key works via /v1/models after migration
+        models_res = client.get("/v1/models", headers={"Authorization": f"Bearer {legacy_raw}"})
+        assert models_res.status_code == 200
+        assert [m["id"] for m in models_res.json()["data"]] == ["gpt-4o-mini"]
+
+    # Legacy key works via /v1/chat/completions after migration
+    chat_status, _, _ = asyncio.run(
+        _run_asgi_request(
+            app,
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=mock_upstream.app)),
+            path="/v1/chat/completions",
+            headers={"Authorization": f"Bearer {legacy_raw}"},
+            payload={"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "legacy"}]},
+        )
+    )
+    assert chat_status == 200

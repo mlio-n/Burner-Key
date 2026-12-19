@@ -23,10 +23,11 @@ from keys import (
     check_key,
     get_db,
     get_upstream_target,
+    lookup_allowed_models,
     release_reservation,
     release_reservation_with_error,
 )
-from pricing import SUPPORTED_MODELS
+from pricing import calculate_image_cost
 
 router = APIRouter(tags=["proxy"])
 
@@ -72,6 +73,17 @@ def _build_openai_url(base_url: str, provider: str) -> str:
     if clean.endswith(("/v1", "/openai", "/v1beta/openai")):
         return f"{clean}/chat/completions"
     return f"{clean}/v1/chat/completions"
+
+
+def _build_openai_images_url(base_url: str, provider: str) -> str:
+    clean = base_url.rstrip("/")
+    if clean.endswith("/images/generations"):
+        return clean
+    if provider == "mock" and not clean.endswith("/v1"):
+        return f"{clean}/v1/images/generations"
+    if clean.endswith(("/v1", "/openai", "/v1beta/openai")):
+        return f"{clean}/images/generations"
+    return f"{clean}/v1/images/generations"
 
 
 def _build_anthropic_url(base_url: str) -> str:
@@ -247,23 +259,17 @@ def _is_key_revoked_sync(key_id: int) -> bool:
     return True if not row else bool(row["is_revoked"])
 
 
-def _lookup_burner_models_sync(burner_key: str) -> tuple[list[str] | None, str | None]:
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT allowed_models, expires_at, is_revoked FROM burner_keys WHERE api_key = ?",
-            (burner_key,),
-        ).fetchone()
-
-    if not row or bool(row["is_revoked"]):
-        return None, "Invalid or revoked burner API key."
-
-    if datetime.now(timezone.utc) >= _parse_utc_iso(str(row["expires_at"])):  # noqa: UP017
-        return None, "Burner key has expired."
-
-    allowed = json.loads(row["allowed_models"])
-    if "*" in allowed:
-        return list(SUPPORTED_MODELS), None
-    return list(dict.fromkeys(str(m) for m in allowed if str(m).strip())), None
+def _extract_usage_cost(usage: Any) -> float | None:
+    """Extract numeric USD cost from upstream usage.cost (e.g. OpenRouter)."""
+    if not isinstance(usage, dict):
+        return None
+    raw_cost = usage.get("cost")
+    if isinstance(raw_cost, bool) or not isinstance(raw_cost, (int, float)):
+        return None
+    cost = float(raw_cost)
+    if not math.isfinite(cost) or cost < 0:
+        return None
+    return cost
 
 
 def _get_http_client(request: Request) -> tuple[httpx.AsyncClient, bool]:
@@ -293,16 +299,31 @@ async def _release_with_error_async(
 
 
 async def _add_spend_async(
-    key_id: int, model: str, input_tokens: int, output_tokens: int
+    key_id: int,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    *,
+    explicit_cost_usd: float | None = None,
 ) -> None:
     with anyio.CancelScope(shield=True):
-        await asyncio.to_thread(add_spend, key_id, model, input_tokens, output_tokens)
+        await asyncio.to_thread(
+            add_spend,
+            key_id,
+            model,
+            input_tokens,
+            output_tokens,
+            explicit_cost_usd=explicit_cost_usd,
+        )
 
 
-def _extract_sse_chunk_metrics(payload: dict[str, Any]) -> tuple[int | None, int | None, int]:
+def _extract_sse_chunk_metrics(
+    payload: dict[str, Any],
+) -> tuple[int | None, int | None, int, float | None]:
     prompt_tok: int | None = None
     completion_tok: int | None = None
     delta_chars = 0
+    usage_cost: float | None = None
 
     usage = payload.get("usage")
     if isinstance(usage, dict):
@@ -310,6 +331,7 @@ def _extract_sse_chunk_metrics(payload: dict[str, Any]) -> tuple[int | None, int
             prompt_tok = max(0, int(usage["prompt_tokens"]))
         if "completion_tokens" in usage and usage["completion_tokens"] is not None:
             completion_tok = max(0, int(usage["completion_tokens"]))
+        usage_cost = _extract_usage_cost(usage)
 
     for choice in payload.get("choices") or ():
         if not isinstance(choice, dict):
@@ -324,7 +346,7 @@ def _extract_sse_chunk_metrics(payload: dict[str, Any]) -> tuple[int | None, int
         if isinstance(reasoning, str):
             delta_chars += len(reasoning)
 
-    return prompt_tok, completion_tok, delta_chars
+    return prompt_tok, completion_tok, delta_chars, usage_cost
 
 
 async def _handle_openai_stream(
@@ -374,6 +396,7 @@ async def _handle_openai_stream(
         settled = False
         prompt_tokens: int | None = None
         completion_tokens: int | None = None
+        explicit_cost: float | None = None
         output_chars = 0
         saw_content = False
         stream_error: str | None = None
@@ -401,11 +424,13 @@ async def _handle_openai_stream(
                         except ValueError:
                             chunk = None
                         if isinstance(chunk, dict):
-                            p_tok, c_tok, d_chars = _extract_sse_chunk_metrics(chunk)
+                            p_tok, c_tok, d_chars, u_cost = _extract_sse_chunk_metrics(chunk)
                             if p_tok is not None:
                                 prompt_tokens = p_tok
                             if c_tok is not None:
                                 completion_tokens = c_tok
+                            if u_cost is not None:
+                                explicit_cost = u_cost
                             if d_chars > 0:
                                 output_chars += d_chars
                                 saw_content = True
@@ -428,12 +453,17 @@ async def _handle_openai_stream(
 
                 if not settled:
                     settled = True
-                    if prompt_tokens is not None or completion_tokens is not None:
+                    if (
+                        explicit_cost is not None
+                        or prompt_tokens is not None
+                        or completion_tokens is not None
+                    ):
                         await _add_spend_async(
                             key_id,
                             model,
                             prompt_tokens or 0,
                             completion_tokens or 0,
+                            explicit_cost_usd=explicit_cost,
                         )
                     elif saw_content or output_chars > 0:
                         await _add_spend_async(
@@ -477,12 +507,18 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
         check_key, burner_key, requested_model
     )
     if err_status is not None or key_id is None:
-        err_code = {
-            401: "authentication_error",
-            402: "budget_exceeded",
-            403: "permission_error",
-            429: "rate_limit_exceeded",
-        }.get(err_status or 401, "burner_key_error")
+        if err_status == 402:
+            err_code = (
+                "request_limit_exceeded"
+                if "request limit" in (err_msg or "").lower()
+                else "budget_exceeded"
+            )
+        else:
+            err_code = {
+                401: "authentication_error",
+                403: "permission_error",
+                429: "rate_limit_exceeded",
+            }.get(err_status or 401, "burner_key_error")
         return _error_response(err_status or 401, err_code, err_msg or "Access denied.")
 
     target = await asyncio.to_thread(get_upstream_target, key_id)
@@ -584,6 +620,7 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
     if upstream_protocol == "anthropic":
         usage = raw_response.get("usage") or {}
         input_tokens, output_tokens = _extract_anthropic_tokens(usage)
+        explicit_cost = _extract_usage_cost(usage)
         final_body = (
             dict(raw_response)
             if caller_protocol == "anthropic"
@@ -593,6 +630,7 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
         usage = raw_response.get("usage") or {}
         input_tokens = max(0, int(usage.get("prompt_tokens") or 0))
         output_tokens = max(0, int(usage.get("completion_tokens") or 0))
+        explicit_cost = _extract_usage_cost(usage)
         final_body = (
             dict(raw_response)
             if caller_protocol == "openai"
@@ -600,7 +638,13 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
         )
 
     final_body["model"] = requested_model
-    await _add_spend_async(key_id, requested_model, input_tokens, output_tokens)
+    await _add_spend_async(
+        key_id,
+        requested_model,
+        input_tokens,
+        output_tokens,
+        explicit_cost_usd=explicit_cost,
+    )
     return JSONResponse(status_code=200, content=final_body)
 
 
@@ -611,7 +655,7 @@ async def list_burner_models(request: Request) -> JSONResponse:
     if not burner_key:
         return _error_response(401, "authentication_error", "Missing burner API key.")
 
-    models, err_msg = await asyncio.to_thread(_lookup_burner_models_sync, burner_key)
+    models, err_msg = await asyncio.to_thread(lookup_allowed_models, burner_key)
     if err_msg is not None or models is None:
         return _error_response(401, "authentication_error", err_msg or "Invalid burner API key.")
 
@@ -630,6 +674,127 @@ async def list_burner_models(request: Request) -> JSONResponse:
             ],
         },
     )
+
+
+@router.post("/v1/images/generations")
+async def proxy_openai_images_generations(request: Request) -> Response:
+    """OpenAI-compatible /v1/images/generations passthrough with budget & request limits."""
+    try:
+        body: dict[str, Any] = await request.json()
+    except (ValueError, UnicodeDecodeError):
+        return _error_response(400, "invalid_request_error", "Request body must be valid JSON.")
+
+    if not isinstance(body, dict):
+        return _error_response(400, "invalid_request_error", "Request body must be a JSON object.")
+
+    requested_model = str(body.get("model") or "dall-e-2").strip() or "dall-e-2"
+    burner_key = _extract_burner_key(request)
+    key_id, err_status, err_msg = await asyncio.to_thread(
+        check_key, burner_key, requested_model
+    )
+    if err_status is not None or key_id is None:
+        if err_status == 402:
+            err_code = (
+                "request_limit_exceeded"
+                if "request limit" in (err_msg or "").lower()
+                else "budget_exceeded"
+            )
+        else:
+            err_code = {
+                401: "authentication_error",
+                403: "permission_error",
+                429: "rate_limit_exceeded",
+            }.get(err_status or 401, "burner_key_error")
+        return _error_response(err_status or 401, err_code, err_msg or "Access denied.")
+
+    target = await asyncio.to_thread(get_upstream_target, key_id)
+    provider = target["provider"]
+    upstream_protocol = target["protocol"]
+    base_url = target["base_url"]
+    upstream_key = target["api_key"]
+
+    if not upstream_key and provider != "custom":
+        await _release_async(key_id)
+        return _error_response(500, "configuration_error", "Upstream master key is not configured.")
+
+    if upstream_protocol == "anthropic":
+        msg = "Image generation is not supported on Anthropic-only vaults."
+        await _release_with_error_async(key_id, requested_model, 400, msg)
+        return _error_response(400, "unsupported_endpoint", msg)
+
+    upstream_url = _build_openai_images_url(base_url, provider)
+    headers = {
+        "Authorization": f"Bearer {upstream_key}",
+        "content-type": "application/json",
+    }
+    client, owns_client = _get_http_client(request)
+
+    try:
+        upstream_res = await client.post(upstream_url, headers=headers, json=body)
+    except httpx.HTTPError as exc:
+        await _close_owned_client(client, owns_client)
+        log_msg = (
+            "Upstream request timed out."
+            if isinstance(exc, httpx.TimeoutException)
+            else "Upstream provider is unreachable."
+        )
+        await _release_with_error_async(key_id, requested_model, 502, log_msg)
+        return _error_response(502, "upstream_unreachable", "Upstream provider is unreachable.")
+
+    await _close_owned_client(client, owns_client)
+
+    if not (200 <= upstream_res.status_code < 300):
+        status_out, code_out, msg_out = _map_upstream_status(upstream_res.status_code)
+        await _release_with_error_async(
+            key_id,
+            requested_model,
+            status_out,
+            f"Upstream HTTP {upstream_res.status_code}: {msg_out}",
+        )
+        return _error_response(status_out, code_out, msg_out)
+
+    try:
+        raw_response = upstream_res.json()
+    except ValueError:
+        await _release_with_error_async(
+            key_id, requested_model, 502, "Upstream returned invalid JSON."
+        )
+        return _error_response(502, "upstream_invalid_response", "Upstream returned invalid JSON.")
+
+    if not isinstance(raw_response, dict):
+        await _release_with_error_async(
+            key_id, requested_model, 502, "Upstream returned unexpected payload."
+        )
+        return _error_response(
+            502, "upstream_invalid_response", "Upstream returned unexpected payload."
+        )
+
+    usage = raw_response.get("usage") or {}
+    explicit_cost = _extract_usage_cost(usage)
+    input_tokens = max(0, int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0))
+    output_tokens = max(0, int(usage.get("completion_tokens") or usage.get("output_tokens") or 0))
+    if explicit_cost is None:
+        data_items = raw_response.get("data")
+        raw_n = len(data_items) if isinstance(data_items, list) and data_items else body.get("n")
+        try:
+            count = max(1, int(raw_n or 1))
+        except (TypeError, ValueError):
+            count = 1
+        explicit_cost = calculate_image_cost(
+            requested_model,
+            count=count,
+            quality=str(body.get("quality") or "") or None,
+            size=str(body.get("size") or "") or None,
+        )
+
+    await _add_spend_async(
+        key_id,
+        requested_model,
+        input_tokens,
+        output_tokens,
+        explicit_cost_usd=explicit_cost,
+    )
+    return JSONResponse(status_code=200, content=raw_response)
 
 
 @router.post("/v1/messages")

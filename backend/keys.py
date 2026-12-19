@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
+import re
 import secrets
 import sqlite3
 import time
@@ -78,6 +81,49 @@ def _now_utc() -> datetime:
     return datetime.now(timezone.utc)  # noqa: UP017
 
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def hash_burner_key(raw_key: str) -> str:
+    """Return lowercase SHA-256 hex digest of a raw burner API key."""
+    return hashlib.sha256(raw_key.strip().encode("utf-8")).hexdigest()
+
+
+def _is_sha256_hex(value: str) -> bool:
+    return bool(_SHA256_HEX_RE.fullmatch(value or ""))
+
+
+def lookup_burner_key(conn: sqlite3.Connection, raw_key: str) -> sqlite3.Row | None:
+    """Look up a burner_keys row using SHA-256 hash of raw_key."""
+    cleaned = (raw_key or "").strip()
+    if not cleaned:
+        return None
+    return conn.execute(
+        "SELECT * FROM burner_keys WHERE api_key = ?",
+        (hash_burner_key(cleaned),),
+    ).fetchone()
+
+
+def lookup_allowed_models(raw_key: str) -> tuple[list[str] | None, str | None]:
+    """Validate a burner key via SHA-256 hash and return its allowed models."""
+    cleaned = (raw_key or "").strip()
+    if not cleaned:
+        return None, "Missing burner API key."
+    with get_db() as conn:
+        row = lookup_burner_key(conn, cleaned)
+    if not row or bool(row["is_revoked"]):
+        return None, "Invalid or revoked burner API key."
+    expires_at = datetime.fromisoformat(str(row["expires_at"]))
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)  # noqa: UP017
+    if _now_utc() >= expires_at:
+        return None, "Burner key has expired."
+    allowed = json.loads(row["allowed_models"])
+    if "*" in allowed:
+        return list(SUPPORTED_MODELS), None
+    return list(dict.fromkeys(str(m) for m in allowed if str(m).strip())), None
+
+
 def _mask_key(raw_key: str) -> str:
     cleaned = raw_key.strip()
     if len(cleaned) <= 12:
@@ -110,6 +156,7 @@ def init_db() -> None:
                 budget_limit_usd REAL NOT NULL,
                 spent_usd REAL NOT NULL DEFAULT 0.0,
                 request_count INTEGER NOT NULL DEFAULT 0,
+                max_requests INTEGER DEFAULT NULL,
                 expires_at TEXT NOT NULL,
                 is_revoked INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
@@ -150,6 +197,24 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE burner_keys ADD COLUMN master_key_id INTEGER NOT NULL DEFAULT 1"
             )
+        if "request_count" not in cols:
+            conn.execute(
+                "ALTER TABLE burner_keys ADD COLUMN request_count INTEGER NOT NULL DEFAULT 0"
+            )
+        if "max_requests" not in cols:
+            conn.execute(
+                "ALTER TABLE burner_keys ADD COLUMN max_requests INTEGER DEFAULT NULL"
+            )
+
+        # Idempotent migration: hash any legacy plaintext burner_keys.api_key values.
+        legacy_rows = conn.execute("SELECT id, api_key FROM burner_keys").fetchall()
+        for legacy in legacy_rows:
+            stored = str(legacy["api_key"] or "")
+            if stored and not _is_sha256_hex(stored):
+                conn.execute(
+                    "UPDATE burner_keys SET api_key = ? WHERE id = ?",
+                    (hash_burner_key(stored), int(legacy["id"])),
+                )
 
         settings = get_settings()
         existing_masters = conn.execute("SELECT COUNT(*) FROM master_keys").fetchone()[0]
@@ -174,6 +239,15 @@ def init_db() -> None:
             )
 
 
+def _row_max_requests(row: sqlite3.Row) -> int | None:
+    """Safely read optional max_requests column from a sqlite3.Row."""
+    try:
+        raw = row["max_requests"]
+    except IndexError:
+        return None
+    return int(raw) if raw is not None else None
+
+
 def _compute_status(row: sqlite3.Row, now: datetime | None = None) -> str:
     current = now or _now_utc()
     if bool(row["is_revoked"]):
@@ -185,6 +259,9 @@ def _compute_status(row: sqlite3.Row, now: datetime | None = None) -> str:
         return "expired"
     if float(row["spent_usd"]) >= float(row["budget_limit_usd"]):
         return "budget_exceeded"
+    max_requests = _row_max_requests(row)
+    if max_requests is not None and int(row["request_count"]) >= max_requests:
+        return "request_limit_exceeded"
     return "active"
 
 
@@ -254,9 +331,7 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
 
     with get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")  # lock: check + reserve must be one atomic step
-        row = conn.execute(
-            "SELECT * FROM burner_keys WHERE api_key = ?", (cleaned_key,)
-        ).fetchone()
+        row = lookup_burner_key(conn, cleaned_key)
 
         if not row:
             _log_request(conn, None, None, model, 401, "Invalid burner API key.")
@@ -293,6 +368,12 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
             (row["id"],),
         ).fetchone()
         pending_count, pending_usd = int(pending[0]), float(pending[1])
+        max_requests = _row_max_requests(row)
+        if max_requests is not None and (int(row["request_count"]) + pending_count) >= max_requests:
+            msg = "Burner key request limit exceeded."
+            _log_request(conn, row["id"], row["name"], model, 402, msg)
+            return None, 402, msg
+
         budget_cap = budget / 4.0  # a single reservation never holds more than 25% of the budget
         estimate = min(_estimate_request_cost(row, model), budget_cap)
 
@@ -388,9 +469,24 @@ def release_reservation_with_error(
         )
 
 
-def add_spend(key_id: int, model: str, input_tokens: int, output_tokens: int) -> float:
+def add_spend(
+    key_id: int,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    *,
+    explicit_cost_usd: float | None = None,
+) -> float:
     """Record token usage and USD spend for an approved request."""
-    cost_usd = calculate_cost(model, input_tokens, output_tokens)
+    if (
+        explicit_cost_usd is not None
+        and not isinstance(explicit_cost_usd, bool)
+        and math.isfinite(explicit_cost_usd)
+        and explicit_cost_usd >= 0
+    ):
+        cost_usd = round(float(explicit_cost_usd), 6)
+    else:
+        cost_usd = calculate_cost(model, input_tokens, output_tokens)
     with get_db() as conn:
         row = conn.execute(
             "SELECT name FROM burner_keys WHERE id = ?", (key_id,)
@@ -447,6 +543,7 @@ class CreateKeyRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     budget_limit_usd: float = Field(default=0.05, gt=0)
     ttl_minutes: int = Field(default=60, ge=1, le=43200)
+    max_requests: int | None = Field(default=None, ge=1, le=1_000_000)
     allowed_models: list[str] = Field(
         default_factory=lambda: ["claude-haiku-5-5"], min_length=1
     )
@@ -463,6 +560,7 @@ class KeySummaryOut(BaseModel):
     budget_limit_usd: float
     spent_usd: float
     request_count: int
+    max_requests: int | None = None
     expires_at: str
     is_revoked: bool
     status: str
@@ -512,6 +610,7 @@ def _row_to_summary(row: sqlite3.Row) -> KeySummaryOut:
         budget_limit_usd=float(row["budget_limit_usd"]),
         spent_usd=round(float(row["spent_usd"]), 6),
         request_count=int(row["request_count"]),
+        max_requests=_row_max_requests(row),
         expires_at=row["expires_at"],
         is_revoked=bool(row["is_revoked"]),
         status=_compute_status(row),
@@ -647,18 +746,19 @@ def create_key(payload: CreateKeyRequest) -> CreateKeyOut:
             """
             INSERT INTO burner_keys (
                 master_key_id, name, api_key, key_preview, allowed_models,
-                budget_limit_usd, spent_usd, request_count,
+                budget_limit_usd, spent_usd, request_count, max_requests,
                 expires_at, is_revoked, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, 0.0, 0, ?, 0, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 0.0, 0, ?, ?, 0, ?)
             """,
             (
                 master_id,
                 payload.name.strip(),
-                raw_key,
+                hash_burner_key(raw_key),
                 preview,
                 json.dumps(cleaned_models),
                 float(payload.budget_limit_usd),
+                payload.max_requests,
                 expires_at,
                 created_at,
             ),
