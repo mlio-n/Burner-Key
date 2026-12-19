@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
 
 from config import Settings, get_settings
+from licensing import get_active_license
 
 SESSION_COOKIE_NAME = "burner_admin_session"
 _SESSION_PURPOSE = b"burner-key-admin-session-v1"
@@ -213,8 +214,10 @@ def admin_logout(request: Request, response: Response) -> dict[str, bool]:
 def admin_me(request: Request) -> dict[str, object]:
     """Verify current admin session and return safe admin UI config."""
     settings = _get_request_settings(request)
+    license_info = get_active_license(settings)
     return {
         "authenticated": True,
         "role": "admin",
         "public_url": settings.public_url,
+        "plan": license_info.plan,
     }

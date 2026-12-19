@@ -37,6 +37,9 @@ class Settings:
     cookie_secure: bool = False
     login_rate_limit_max: int = 5
     login_rate_limit_window_seconds: int = 60
+    alert_webhook_url: str = ""
+    license_key: str = ""
+    license_public_key: str = ""
 
     @property
     def fernet(self) -> Fernet:
@@ -130,6 +133,11 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         public_url.startswith("https://"),
         "BURNER_COOKIE_SECURE",
     )
+    alert_webhook_url = (source.get("BURNER_ALERT_WEBHOOK_URL") or "").strip()
+    if alert_webhook_url and not alert_webhook_url.startswith(("http://", "https://")):
+        raise ConfigError("BURNER_ALERT_WEBHOOK_URL must start with http:// or https://.")
+    license_key = (source.get("BURNER_LICENSE_KEY") or "").strip()
+    license_public_key = (source.get("BURNER_LICENSE_PUBLIC_KEY") or "").strip()
 
     return Settings(
         admin_secret=admin_secret,
@@ -142,6 +150,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         enable_mock_vault=enable_mock_vault,
         mock_upstream_url=mock_upstream_url,
         cookie_secure=cookie_secure,
+        alert_webhook_url=alert_webhook_url,
+        license_key=license_key,
+        license_public_key=license_public_key,
     )
 
 

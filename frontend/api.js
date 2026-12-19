@@ -107,6 +107,40 @@ export function fetchLogs(limit = 30) {
   return requestJson(`/admin/logs?limit=${limit}`);
 }
 
+export function fetchProjectAnalytics() {
+  return requestJson("/admin/analytics/projects");
+}
+
+export async function downloadLogsCsv(projectTag = "") {
+  const qs = projectTag ? `?project_tag=${encodeURIComponent(projectTag)}` : "";
+  const res = await fetch(`${API_BASE}/admin/export/csv${qs}`, {
+    method: "GET",
+    credentials: "include",
+  });
+  if (res.status === 401) {
+    window.dispatchEvent(
+      new CustomEvent("burner:unauthorized", {
+        detail: { path: "/admin/export/csv", message: "Authentication required." },
+      })
+    );
+    const err = new Error("Oturumunuz sona erdi.");
+    err.status = 401;
+    throw err;
+  }
+  if (!res.ok) {
+    throw new Error(`CSV indirilemedi (HTTP ${res.status})`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = projectTag ? `burner-key-${projectTag}.csv` : "burner-key-logs.csv";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 export async function sendMessage(apiKey, model, message, extraBody = {}) {
   const res = await fetch(`${API_BASE}/v1/chat/completions`, {
     method: "POST",

@@ -9,11 +9,13 @@ import {
   adminLogout,
   createKey,
   createMasterKey,
+  downloadLogsCsv,
   fetchAdminMe,
   fetchKeys,
   fetchLogs,
   fetchMasterKeys,
   fetchModels,
+  fetchProjectAnalytics,
   fetchProviders,
   revokeKey,
 } from "./api.js";
@@ -105,6 +107,8 @@ const state = {
   vaults: [],
   providers: [],
   publicUrl: "http://127.0.0.1:8000",
+  plan: "community",
+  projectAnalytics: [],
   authenticated: false,
 };
 
@@ -282,6 +286,24 @@ function renderShell(root) {
         </article>
       </section>
 
+      <section class="panel panel-projects" aria-label="Proje maliyet özeti">
+        <header class="panel-head">
+          <div class="panel-title-group">
+            <h2>Proje Maliyet Özeti</h2>
+            <span id="planPill" class="plan-pill">Community</span>
+          </div>
+          <button id="exportCsvBtn" type="button" class="btn-csv" title="Log ve maliyet verilerini CSV olarak indir">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+              <path d="M8 2.5v7.5m0 0-3-3m3 3 3-3M2.75 11.5v1.25c0 .41.34.75.75.75h9c.41 0 .75-.34.75-.75V11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span id="exportCsvLabel">CSV İndir</span>
+          </button>
+        </header>
+        <div id="projectsSummaryBody" class="projects-strip">
+          <span class="projects-empty">Henüz proje verisi yok.</span>
+        </div>
+      </section>
+
       <div class="dash-main">
         <section class="panel panel-keys">
           <header class="panel-head">
@@ -404,6 +426,17 @@ function renderDrawer() {
         <div class="field">
           <label class="label" for="keyName">Etiket / Uygulama</label>
           <input id="keyName" class="input" type="text" required maxlength="80" value="Cursor BYOK Demo" />
+        </div>
+
+        <div class="field-grid-2">
+          <div class="field">
+            <label class="label" for="keyProjectTag">Proje Etiketi</label>
+            <input id="keyProjectTag" class="input mono" type="text" maxlength="80" placeholder="banana-studio" />
+          </div>
+          <div class="field">
+            <label class="label" for="keyOwnerEmail">Sahip E-posta</label>
+            <input id="keyOwnerEmail" class="input" type="email" maxlength="160" placeholder="dev@ekip.com" />
+          </div>
         </div>
 
         <div class="field">
@@ -776,6 +809,12 @@ function rowHtml(k) {
   const modelTag = isRestricted
     ? ` <span class="model-tag" title="${escapeHtml(models.join(", "))}">· ${models.length} model</span>`
     : "";
+  const projectBadge = k.project_tag
+    ? `<span class="project-badge mono" title="Proje: ${escapeHtml(k.project_tag)}">#${escapeHtml(k.project_tag)}</span>`
+    : "";
+  const ownerTag = k.owner_email
+    ? ` <span class="provider-tag" title="Sahip: ${escapeHtml(k.owner_email)}">· ${escapeHtml(k.owner_email)}</span>`
+    : "";
   const reqCount = Number(k.request_count) || 0;
   const reqLimit = k.max_requests ? ` / ${Number(k.max_requests)}` : "";
   const expiryTitle = formatExpiryTooltip(k.expires_at);
@@ -785,10 +824,10 @@ function rowHtml(k) {
       <div class="k-name" title="${escapeHtml(k.name)}"><span class="k-id mono">#${String(k.id).padStart(
         3,
         "0"
-      )}</span><span class="k-name-text">${escapeHtml(k.name)}</span></div>
+      )}</span><span class="k-name-text">${escapeHtml(k.name)}</span>${projectBadge}</div>
       <div class="sub"><button type="button" class="kpreview mono${rawKeyFor(k) ? "" : " is-masked"}" data-key-id="${
         k.id
-      }" aria-label="Tam anahtarı göster ve kopyala">${escapeHtml(k.key_preview)}</button><span class="provider-tag">${provider}</span>${modelTag}</div>
+      }" aria-label="Tam anahtarı göster ve kopyala">${escapeHtml(k.key_preview)}</button><span class="provider-tag">${provider}</span>${modelTag}${ownerTag}</div>
     </td>
     <td class="nowrap">
       <div class="meter ${pct >= 80 ? "hot" : ""}" title="%${pct.toFixed(1)}">${cells}</div>
@@ -917,6 +956,34 @@ function renderKpis() {
   if (spentEl) spentEl.textContent = `$${totalSpent.toFixed(4)}`;
   if (remEl) remEl.textContent = `$${remainingBudget.toFixed(4)}`;
   if (blockedEl) blockedEl.textContent = String(blockedCount);
+}
+
+function renderProjects() {
+  const pill = document.getElementById("planPill");
+  if (pill) {
+    const label = state.plan
+      ? state.plan.charAt(0).toUpperCase() + state.plan.slice(1)
+      : "Community";
+    pill.textContent = label;
+    pill.classList.toggle("is-paid", state.plan !== "community");
+  }
+  const host = document.getElementById("projectsSummaryBody");
+  if (!host) return;
+  const list = Array.isArray(state.projectAnalytics) ? state.projectAnalytics : [];
+  if (!list.length) {
+    host.innerHTML = `<span class="projects-empty">Henüz proje verisi yok.</span>`;
+    return;
+  }
+  host.innerHTML = list
+    .map(
+      (p) => `
+      <div class="proj-chip" title="Bütçe: $${Number(p.total_budget_usd || 0).toFixed(4)} · Toplam anahtar: ${p.key_count}">
+        <span class="proj-tag mono">#${escapeHtml(p.project_tag)}</span>
+        <strong class="mono">$${Number(p.total_spent_usd || 0).toFixed(4)}</strong>
+        <span class="proj-meta">${Number(p.request_count) || 0} istek · ${Number(p.active_keys) || 0} aktif / ${Number(p.revoked_keys) || 0} yakılan</span>
+      </div>`
+    )
+    .join("");
 }
 
 function syncRevokeAllBtn() {
@@ -1535,16 +1602,19 @@ Model    : ${sampleModel}
   async function refresh() {
     if (!state.authenticated) return;
     try {
-      const [keys, logs] = await Promise.all([
+      const [keys, logs, projects] = await Promise.all([
         fetchKeys(),
         fetchLogs(50),
+        fetchProjectAnalytics().catch(() => []),
       ]);
       if (!state.authenticated) return;
       state.keys = keys;
       state.logs = logs;
+      state.projectAnalytics = Array.isArray(projects) ? projects : [];
       pruneRawKeys(keys);
       syncPublicUrlUI();
       renderKpis();
+      renderProjects();
       renderKeys();
       if (!state.logsPaused) {
         renderLogs(logs);
@@ -1578,8 +1648,12 @@ Model    : ${sampleModel}
     syncCustomControls();
     try {
       const masterKeyId = await resolveMasterKeyId();
+      const projectTag = document.getElementById("keyProjectTag")?.value.trim() || null;
+      const ownerEmail = document.getElementById("keyOwnerEmail")?.value.trim() || null;
       const created = await createKey({
         name: document.getElementById("keyName").value.trim() || "Burner Key",
+        project_tag: projectTag,
+        owner_email: ownerEmail,
         budget_limit_usd: budgetInfo.budget,
         ttl_minutes: ttlInfo.minutes,
         max_requests: reqInfo.maxRequests,
@@ -1873,6 +1947,29 @@ Model    : ${sampleModel}
     countdownTimer = setInterval(() => tickCountdowns(false), 1000);
   }
 
+  const exportCsvBtn = document.getElementById("exportCsvBtn");
+  const exportCsvLabel = document.getElementById("exportCsvLabel");
+  exportCsvBtn?.addEventListener("click", async () => {
+    if (exportCsvBtn.disabled) return;
+    exportCsvBtn.disabled = true;
+    if (exportCsvLabel) exportCsvLabel.textContent = "İndiriliyor…";
+    try {
+      await downloadLogsCsv();
+      if (exportCsvLabel) exportCsvLabel.textContent = "İndirildi ✓";
+      setTimeout(() => {
+        if (exportCsvLabel) exportCsvLabel.textContent = "CSV İndir";
+      }, 1500);
+    } catch (err) {
+      console.error("CSV export failed:", err);
+      if (exportCsvLabel) exportCsvLabel.textContent = "Hata";
+      setTimeout(() => {
+        if (exportCsvLabel) exportCsvLabel.textContent = "CSV İndir";
+      }, 1500);
+    } finally {
+      exportCsvBtn.disabled = false;
+    }
+  });
+
   function enterLoggedOutState(notice = "") {
     const wasAuthed = state.authenticated;
     state.authenticated = false;
@@ -1881,8 +1978,10 @@ Model    : ${sampleModel}
     state.keys = [];
     state.logs = [];
     state.vaults = [];
+    state.projectAnalytics = [];
     state.logsSig = "";
     renderKpis();
+    renderProjects();
     renderKeys();
     renderLogs([]);
     document.body.dataset.auth = "locked";
@@ -1906,6 +2005,8 @@ Model    : ${sampleModel}
     if (me?.public_url) {
       state.publicUrl = me.public_url;
     }
+    state.plan = String(me?.plan || "community").toLowerCase();
+    renderProjects();
     document.body.dataset.auth = "authenticated";
     if (authGate) authGate.hidden = true;
     if (logoutBtn) logoutBtn.hidden = false;

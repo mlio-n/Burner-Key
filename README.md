@@ -14,6 +14,9 @@
 - **SDK Dostu HTTP `402` Bütçe & İstek Limiti:** Bütçe veya anahtar başına `max_requests` limiti dolduğunda `429` yerine **`402 Payment Required`** (`budget_exceeded` / `request_limit_exceeded`) döner; böylece OpenAI/JS SDK'ları otomatik retry döngüsüne girmez.
 - **Gerçek `usage.cost` & Görsel Endpoint Desteği:** Upstream yanıtında `usage.cost` (ör. OpenRouter) varsa token tahmini yerine doğrudan bu gerçek maliyet düşülür. `/v1/images/generations` ucu da bütçe/istek kalkanı altında passthrough olarak çalışır.
 - **SHA-256 Hash'li Burner Key Güvenliği:** Veritabanında `burner_keys.api_key` düz metin yerine SHA-256 hash olarak saklanır (eski düz metin satırları açılışta otomatik ve idempotent olarak hash'lenir). Tarayıcıda ham anahtarlar `localStorage` yerine `sessionStorage`'da tutulur ve çıkışta silinir.
+- **Proje Etiketleme, Maliyet Özeti & CSV Dışa Aktarma:** Anahtarlara `project_tag` ve `owner_email` eklenebilir; `GET /admin/analytics/projects` proje bazlı harcama/istek/durum özetini, `GET /admin/export/csv` ise formül enjeksiyonu korumalı CSV çıktısını döner.
+- **Arka Plan Bütçe Uyarıları (%80 / %100):** `BURNER_ALERT_WEBHOOK_URL` tanımlıysa eşik aşımlarında Discord/Slack uyumlu bildirim non-blocking arka plan görevi olarak gönderilir ve anahtar bazında tekilleştirilir (`alert_80_sent`, `alert_100_sent`). Webhook hatası proxy yanıtını etkilemez.
+- **Çevrimdışı Open-Core Lisans Sözleşmesi:** `backend/licensing.py` Ed25519 imzalı lisansları sıfır ağ çağrısıyla doğrular ve `/admin/auth/me` yanıtında `plan` bilgisini (varsayılan `"community"`) döndürür. Hiçbir Community özelliği kısıtlanmaz.
 - **Hazır BYOK Konfigürasyon & Model Allowlist:** Kontrol panelinde `allowed_models` seçici ve yeni anahtar için tek tıkla kopyalanabilir `Cursor / Cline`, `Python`, `OpenRouter / JS`, `curl` sekmeleri yer alır.
 - **Sansürlenmiş Hata & Canlı Log Görünürlüğü:** Upstream `4xx/5xx`, timeout ve ağ hataları iç URL veya anahtar sızdırmadan istemciye döndürülür ve anında `request_logs` tablosuna (canlı panele) kaydedilir.
 - **Build Adımı Olmayan Arayüz:** Koyu tema öncelikli Vanilla JS + CSS kontrol paneli ve gömülü `/v1/chat/completions` simülatörü.
@@ -244,7 +247,9 @@ Tüm API ve proxy hataları aynı sansürlenmiş JSON zarfını döner:
 | `GET /health` | Public | Minimal sağlık kontrolü (`{"status": "ok", "version": "..."}`) |
 | `POST /admin/auth/login` | Public (Rate-Limited) | `BURNER_ADMIN_SECRET` ile oturum çerezi açar |
 | `POST /admin/auth/logout` | Admin | Oturum çerezini temizler |
-| `GET /admin/auth/me` | Admin | Oturumu doğrular ve `public_url` döndürür |
+| `GET /admin/auth/me` | Admin | Oturumu doğrular, `public_url` ve `plan` bilgisini döndürür |
+| `GET /admin/analytics/projects` | Admin | `project_tag` bazlı harcama, istek ve aktif/yakılan anahtar özeti |
+| `GET /admin/export/csv` | Admin | Log ve maliyet verilerini CSV injection korumalı dışa aktarır (`?project_tag=`) |
 | `GET /admin/providers` | Admin | Desteklenen sağlayıcılar ve varsayılan modeller |
 | `GET /admin/models` | Admin | Desteklenen model listesi (`?provider=...`) |
 | `POST /admin/master-keys` | Admin | Gerçek API anahtarını Fernet ile şifreleyip kasaya ekler |
@@ -254,6 +259,8 @@ Tüm API ve proxy hataları aynı sansürlenmiş JSON zarfını döner:
 | `GET /admin/keys` | Admin | Tüm Burner Key'leri canlı durum ve harcamalarıyla listeler |
 | `POST /admin/keys/{id}/revoke` | Admin | **Kill Switch:** Anahtarı anında yakar |
 | `GET /admin/logs` | Admin | Başarılı istekler, `401/402/403` engellemeler ve upstream hata logları |
+| `BURNER_ALERT_WEBHOOK_URL` | Opsiyonel (`.env`) | Discord/Slack webhook URL'i (%80 ve %100 bütçe uyarıları) |
+| `BURNER_LICENSE_KEY` | Opsiyonel (`.env`) | Çevrimdışı Ed25519 lisans anahtarı (varsayılan: `community`) |
 | `GET /v1/models` | Burner Key | Anahtarın izinli model listesi |
 | `POST /v1/chat/completions` | Burner Key | OpenAI uyumlu proxy (gerçek SSE passthrough + `usage.cost` takibi) |
 | `POST /v1/images/generations` | Burner Key | OpenAI uyumlu görsel üretimi passthrough (bütçe, `usage.cost` ve görsel fiyatı takibi) |

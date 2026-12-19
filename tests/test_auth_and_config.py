@@ -106,6 +106,7 @@ def test_login_admin_logout_flow(tmp_path: Path) -> None:
             "authenticated": True,
             "role": "admin",
             "public_url": settings.public_url,
+            "plan": "community",
         }
 
         keys_res = client.get("/admin/keys")
@@ -148,6 +149,7 @@ def test_admin_me_returns_custom_public_url_without_leaking_in_health(tmp_path: 
             "authenticated": True,
             "role": "admin",
             "public_url": custom_url,
+            "plan": "community",
         }
 
 
@@ -188,6 +190,15 @@ def test_config_fail_fast_and_mock_vault_gate(tmp_path: Path) -> None:
                 "BURNER_ADMIN_SECRET": "secret",
                 "BURNER_ENCRYPTION_KEY": valid_fernet,
                 "BURNER_CORS_ORIGINS": "*",
+            }
+        )
+
+    with pytest.raises(ConfigError, match="BURNER_ALERT_WEBHOOK_URL"):
+        load_settings(
+            {
+                "BURNER_ADMIN_SECRET": "secret",
+                "BURNER_ENCRYPTION_KEY": valid_fernet,
+                "BURNER_ALERT_WEBHOOK_URL": "ftp://hooks.example.com/alert",
             }
         )
 

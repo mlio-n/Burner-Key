@@ -1951,6 +1951,109 @@ tr.is-dead .k-name-text {
   font-size: 12.5px;
 }
 
+/* ---------- Project Summary, Tags & CSV Export ---------- */
+
+.field-grid-2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+}
+
+.project-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid var(--magenta-border);
+  border-radius: 999px;
+  background: var(--magenta-soft);
+  color: var(--magenta);
+  font-size: 10.5px;
+  font-weight: 500;
+  vertical-align: middle;
+}
+
+.panel-projects {
+  flex: none;
+}
+
+.projects-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+}
+
+.projects-empty {
+  font-size: 12px;
+  color: var(--text-subtle);
+}
+
+.proj-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  font-size: 12px;
+}
+
+.proj-tag {
+  color: var(--magenta);
+  font-weight: 500;
+}
+
+.proj-meta {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.plan-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.plan-pill.is-paid {
+  border-color: var(--magenta-border);
+  background: var(--magenta-soft);
+  color: var(--magenta);
+}
+
+.btn-csv {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-csv:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.btn-csv:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
 /* ---------- Model Allowlist & BYOK Config Snippets ---------- */
 
 .custom-unit-label {

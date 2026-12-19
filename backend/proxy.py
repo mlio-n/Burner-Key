@@ -17,13 +17,15 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from alerts import schedule_budget_alerts
 from auth import error_payload
+from config import get_settings
 from keys import (
-    add_spend,
     check_key,
     get_db,
     get_upstream_target,
     lookup_allowed_models,
+    record_spend_and_alerts,
     release_reservation,
     release_reservation_with_error,
 )
@@ -305,16 +307,21 @@ async def _add_spend_async(
     output_tokens: int,
     *,
     explicit_cost_usd: float | None = None,
+    app: Any = None,
 ) -> None:
     with anyio.CancelScope(shield=True):
-        await asyncio.to_thread(
-            add_spend,
+        _cost, alerts = await asyncio.to_thread(
+            record_spend_and_alerts,
             key_id,
             model,
             input_tokens,
             output_tokens,
             explicit_cost_usd=explicit_cost_usd,
         )
+        if alerts and app is not None:
+            webhook_url = get_settings().alert_webhook_url
+            if webhook_url:
+                schedule_budget_alerts(app, webhook_url, alerts)
 
 
 def _extract_sse_chunk_metrics(
@@ -464,6 +471,7 @@ async def _handle_openai_stream(
                             prompt_tokens or 0,
                             completion_tokens or 0,
                             explicit_cost_usd=explicit_cost,
+                            app=request.app,
                         )
                     elif saw_content or output_chars > 0:
                         await _add_spend_async(
@@ -471,6 +479,7 @@ async def _handle_openai_stream(
                             model,
                             _estimate_prompt_tokens(forward_body),
                             max(1, math.ceil(output_chars / 4)),
+                            app=request.app,
                         )
                     elif stream_error is not None:
                         await _release_with_error_async(key_id, model, 502, stream_error)
@@ -644,6 +653,7 @@ async def _handle_proxy_request(request: Request, caller_protocol: str) -> Respo
         input_tokens,
         output_tokens,
         explicit_cost_usd=explicit_cost,
+        app=request.app,
     )
     return JSONResponse(status_code=200, content=final_body)
 
@@ -793,6 +803,7 @@ async def proxy_openai_images_generations(request: Request) -> Response:
         input_tokens,
         output_tokens,
         explicit_cost_usd=explicit_cost,
+        app=request.app,
     )
     return JSONResponse(status_code=200, content=raw_response)
 

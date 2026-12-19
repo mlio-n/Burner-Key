@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
 import math
 import re
@@ -16,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 
 from auth import require_admin
@@ -157,6 +159,10 @@ def init_db() -> None:
                 spent_usd REAL NOT NULL DEFAULT 0.0,
                 request_count INTEGER NOT NULL DEFAULT 0,
                 max_requests INTEGER DEFAULT NULL,
+                project_tag TEXT DEFAULT NULL,
+                owner_email TEXT DEFAULT NULL,
+                alert_80_sent INTEGER NOT NULL DEFAULT 0,
+                alert_100_sent INTEGER NOT NULL DEFAULT 0,
                 expires_at TEXT NOT NULL,
                 is_revoked INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
@@ -166,6 +172,8 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 burner_key_id INTEGER REFERENCES burner_keys(id) ON DELETE SET NULL,
                 burner_key_name TEXT,
+                project_tag TEXT DEFAULT NULL,
+                owner_email TEXT DEFAULT NULL,
                 model TEXT,
                 status_code INTEGER NOT NULL,
                 error_message TEXT,
@@ -205,6 +213,42 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE burner_keys ADD COLUMN max_requests INTEGER DEFAULT NULL"
             )
+        if "project_tag" not in cols:
+            conn.execute(
+                "ALTER TABLE burner_keys ADD COLUMN project_tag TEXT DEFAULT NULL"
+            )
+        if "owner_email" not in cols:
+            conn.execute(
+                "ALTER TABLE burner_keys ADD COLUMN owner_email TEXT DEFAULT NULL"
+            )
+        if "alert_80_sent" not in cols:
+            conn.execute(
+                "ALTER TABLE burner_keys ADD COLUMN alert_80_sent INTEGER NOT NULL DEFAULT 0"
+            )
+        if "alert_100_sent" not in cols:
+            conn.execute(
+                "ALTER TABLE burner_keys ADD COLUMN alert_100_sent INTEGER NOT NULL DEFAULT 0"
+            )
+
+        log_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(request_logs)").fetchall()
+        }
+        if "project_tag" not in log_cols:
+            conn.execute(
+                "ALTER TABLE request_logs ADD COLUMN project_tag TEXT DEFAULT NULL"
+            )
+        if "owner_email" not in log_cols:
+            conn.execute(
+                "ALTER TABLE request_logs ADD COLUMN owner_email TEXT DEFAULT NULL"
+            )
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_burner_keys_project_tag ON burner_keys(project_tag)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_request_logs_project_tag ON request_logs(project_tag)"
+        )
 
         # Idempotent migration: hash any legacy plaintext burner_keys.api_key values.
         legacy_rows = conn.execute("SELECT id, api_key FROM burner_keys").fetchall()
@@ -239,12 +283,24 @@ def init_db() -> None:
             )
 
 
+def _row_get(row: sqlite3.Row, col: str, default: Any = None) -> Any:
+    """Safely read an optional column from a sqlite3.Row."""
+    try:
+        return row[col]
+    except IndexError:
+        return default
+
+
+def _normalize_optional_text(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    return cleaned or None
+
+
 def _row_max_requests(row: sqlite3.Row) -> int | None:
     """Safely read optional max_requests column from a sqlite3.Row."""
-    try:
-        raw = row["max_requests"]
-    except IndexError:
-        return None
+    raw = _row_get(row, "max_requests")
     return int(raw) if raw is not None else None
 
 
@@ -275,18 +331,22 @@ def _log_request(
     input_tokens: int = 0,
     output_tokens: int = 0,
     cost_usd: float = 0.0,
+    project_tag: str | None = None,
+    owner_email: str | None = None,
 ) -> None:
     conn.execute(
         """
         INSERT INTO request_logs (
-            burner_key_id, burner_key_name, model, status_code, error_message,
-            input_tokens, output_tokens, cost_usd, created_at
+            burner_key_id, burner_key_name, project_tag, owner_email, model, status_code,
+            error_message, input_tokens, output_tokens, cost_usd, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             burner_key_id,
             burner_key_name,
+            project_tag,
+            owner_email,
             model,
             status_code,
             error_message,
@@ -339,7 +399,16 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
 
         if bool(row["is_revoked"]):
             msg = "Burner key has been revoked."
-            _log_request(conn, row["id"], row["name"], model, 401, msg)
+            _log_request(
+                conn,
+                row["id"],
+                row["name"],
+                model,
+                401,
+                msg,
+                project_tag=_row_get(row, "project_tag"),
+                owner_email=_row_get(row, "owner_email"),
+            )
             return None, 401, msg
 
         expires_at = datetime.fromisoformat(row["expires_at"])
@@ -347,13 +416,31 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
             expires_at = expires_at.replace(tzinfo=timezone.utc)  # noqa: UP017
         if _now_utc() >= expires_at:
             msg = "Burner key has expired."
-            _log_request(conn, row["id"], row["name"], model, 401, msg)
+            _log_request(
+                conn,
+                row["id"],
+                row["name"],
+                model,
+                401,
+                msg,
+                project_tag=_row_get(row, "project_tag"),
+                owner_email=_row_get(row, "owner_email"),
+            )
             return None, 401, msg
 
         allowed_models = json.loads(row["allowed_models"])
         if "*" not in allowed_models and model not in allowed_models:
             msg = f"Model '{model}' is not allowed for this burner key."
-            _log_request(conn, row["id"], row["name"], model, 403, msg)
+            _log_request(
+                conn,
+                row["id"],
+                row["name"],
+                model,
+                403,
+                msg,
+                project_tag=_row_get(row, "project_tag"),
+                owner_email=_row_get(row, "owner_email"),
+            )
             return None, 403, msg
 
         spent = float(row["spent_usd"])
@@ -371,7 +458,16 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
         max_requests = _row_max_requests(row)
         if max_requests is not None and (int(row["request_count"]) + pending_count) >= max_requests:
             msg = "Burner key request limit exceeded."
-            _log_request(conn, row["id"], row["name"], model, 402, msg)
+            _log_request(
+                conn,
+                row["id"],
+                row["name"],
+                model,
+                402,
+                msg,
+                project_tag=_row_get(row, "project_tag"),
+                owner_email=_row_get(row, "owner_email"),
+            )
             return None, 402, msg
 
         budget_cap = budget / 4.0  # a single reservation never holds more than 25% of the budget
@@ -381,7 +477,16 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
         # have reserved the rest of it.
         if spent >= budget or (pending_count > 0 and spent + pending_usd + estimate > budget):
             msg = "Burner key budget limit exceeded."
-            _log_request(conn, row["id"], row["name"], model, 402, msg)
+            _log_request(
+                conn,
+                row["id"],
+                row["name"],
+                model,
+                402,
+                msg,
+                project_tag=_row_get(row, "project_tag"),
+                owner_email=_row_get(row, "owner_email"),
+            )
             return None, 402, msg
 
         conn.execute(
@@ -455,9 +560,11 @@ def release_reservation_with_error(
     """Release one pending reservation and record an upstream/proxy error in request_logs."""
     with get_db() as conn:
         row = conn.execute(
-            "SELECT name FROM burner_keys WHERE id = ?", (key_id,)
+            "SELECT name, project_tag, owner_email FROM burner_keys WHERE id = ?", (key_id,)
         ).fetchone()
         key_name = row["name"] if row else None
+        project_tag = _row_get(row, "project_tag") if row else None
+        owner_email = _row_get(row, "owner_email") if row else None
         _release_oldest_reservation(conn, key_id)
         _log_request(
             conn=conn,
@@ -466,32 +573,41 @@ def release_reservation_with_error(
             model=model,
             status_code=status_code,
             error_message=error_message[:500],
+            project_tag=project_tag,
+            owner_email=owner_email,
         )
 
 
-def add_spend(
-    key_id: int,
+def _compute_spend_cost(
     model: str,
     input_tokens: int,
     output_tokens: int,
-    *,
     explicit_cost_usd: float | None = None,
 ) -> float:
-    """Record token usage and USD spend for an approved request."""
     if (
         explicit_cost_usd is not None
         and not isinstance(explicit_cost_usd, bool)
         and math.isfinite(explicit_cost_usd)
         and explicit_cost_usd >= 0
     ):
-        cost_usd = round(float(explicit_cost_usd), 6)
-    else:
-        cost_usd = calculate_cost(model, input_tokens, output_tokens)
+        return round(float(explicit_cost_usd), 6)
+    return calculate_cost(model, input_tokens, output_tokens)
+
+
+def record_spend_and_alerts(
+    key_id: int,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    *,
+    explicit_cost_usd: float | None = None,
+) -> tuple[float, list[dict[str, Any]]]:
+    """Record usage/spend atomically and return deduplicated 80%/100% webhook alerts."""
+    cost_usd = _compute_spend_cost(model, input_tokens, output_tokens, explicit_cost_usd)
+    alerts_enabled = bool(get_settings().alert_webhook_url)
+    alerts: list[dict[str, Any]] = []
+
     with get_db() as conn:
-        row = conn.execute(
-            "SELECT name FROM burner_keys WHERE id = ?", (key_id,)
-        ).fetchone()
-        key_name = row["name"] if row else None
         conn.execute(
             """
             UPDATE burner_keys
@@ -501,6 +617,18 @@ def add_spend(
             """,
             (cost_usd, key_id),
         )
+        row = conn.execute(
+            """
+            SELECT id, name, key_preview, project_tag, owner_email,
+                   spent_usd, budget_limit_usd, alert_80_sent, alert_100_sent
+            FROM burner_keys
+            WHERE id = ?
+            """,
+            (key_id,),
+        ).fetchone()
+        key_name = row["name"] if row else None
+        project_tag = _row_get(row, "project_tag") if row else None
+        owner_email = _row_get(row, "owner_email") if row else None
         _release_oldest_reservation(conn, key_id)
         _log_request(
             conn=conn,
@@ -512,7 +640,67 @@ def add_spend(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cost_usd=cost_usd,
+            project_tag=project_tag,
+            owner_email=owner_email,
         )
+
+        if alerts_enabled and row is not None:
+            budget = float(row["budget_limit_usd"] or 0.0)
+            spent = float(row["spent_usd"] or 0.0)
+            if budget > 0:
+                usage_pct = (spent / budget) * 100.0
+                base_alert = {
+                    "burner_key_id": int(row["id"]),
+                    "key_name": row["name"],
+                    "key_preview": row["key_preview"],
+                    "project_tag": project_tag,
+                    "owner_email": owner_email,
+                    "spent_usd": spent,
+                    "budget_limit_usd": budget,
+                    "usage_pct": usage_pct,
+                }
+                if usage_pct >= 100.0:
+                    cur = conn.execute(
+                        """
+                        UPDATE burner_keys
+                        SET alert_80_sent = 1, alert_100_sent = 1
+                        WHERE id = ? AND alert_100_sent = 0
+                        """,
+                        (key_id,),
+                    )
+                    if cur.rowcount == 1:
+                        alerts.append({**base_alert, "threshold_pct": 100})
+                elif usage_pct >= 80.0:
+                    cur = conn.execute(
+                        """
+                        UPDATE burner_keys
+                        SET alert_80_sent = 1
+                        WHERE id = ? AND alert_80_sent = 0
+                        """,
+                        (key_id,),
+                    )
+                    if cur.rowcount == 1:
+                        alerts.append({**base_alert, "threshold_pct": 80})
+
+    return cost_usd, alerts
+
+
+def add_spend(
+    key_id: int,
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    *,
+    explicit_cost_usd: float | None = None,
+) -> float:
+    """Record token usage and USD spend for an approved request."""
+    cost_usd, _alerts = record_spend_and_alerts(
+        key_id,
+        model,
+        input_tokens,
+        output_tokens,
+        explicit_cost_usd=explicit_cost_usd,
+    )
     return cost_usd
 
 
@@ -544,6 +732,8 @@ class CreateKeyRequest(BaseModel):
     budget_limit_usd: float = Field(default=0.05, gt=0)
     ttl_minutes: int = Field(default=60, ge=1, le=43200)
     max_requests: int | None = Field(default=None, ge=1, le=1_000_000)
+    project_tag: str | None = Field(default=None, max_length=80)
+    owner_email: str | None = Field(default=None, max_length=160)
     allowed_models: list[str] = Field(
         default_factory=lambda: ["claude-haiku-5-5"], min_length=1
     )
@@ -556,6 +746,8 @@ class KeySummaryOut(BaseModel):
     provider: str
     name: str
     key_preview: str
+    project_tag: str | None = None
+    owner_email: str | None = None
     allowed_models: list[str]
     budget_limit_usd: float
     spent_usd: float
@@ -575,6 +767,8 @@ class RequestLogOut(BaseModel):
     id: int
     burner_key_id: int | None
     burner_key_name: str | None
+    project_tag: str | None = None
+    owner_email: str | None = None
     model: str | None
     status_code: int
     error_message: str | None
@@ -582,6 +776,17 @@ class RequestLogOut(BaseModel):
     output_tokens: int
     cost_usd: float
     created_at: str
+
+
+class ProjectAnalyticsOut(BaseModel):
+    project_tag: str
+    total_spent_usd: float
+    total_budget_usd: float
+    request_count: int
+    key_count: int
+    active_keys: int
+    revoked_keys: int
+    inactive_keys: int
 
 
 def _row_to_master_out(row: sqlite3.Row) -> MasterKeyOut:
@@ -606,6 +811,8 @@ def _row_to_summary(row: sqlite3.Row) -> KeySummaryOut:
         provider=row["provider"] or "mock",
         name=row["name"],
         key_preview=row["key_preview"],
+        project_tag=_row_get(row, "project_tag"),
+        owner_email=_row_get(row, "owner_email"),
         allowed_models=json.loads(row["allowed_models"]),
         budget_limit_usd=float(row["budget_limit_usd"]),
         spent_usd=round(float(row["spent_usd"]), 6),
@@ -742,14 +949,17 @@ def create_key(payload: CreateKeyRequest) -> CreateKeyOut:
             if not master_exists:
                 raise HTTPException(status_code=404, detail="Master key not found.")
 
+        project_tag = _normalize_optional_text(payload.project_tag)
+        owner_email = _normalize_optional_text(payload.owner_email)
         cursor = conn.execute(
             """
             INSERT INTO burner_keys (
                 master_key_id, name, api_key, key_preview, allowed_models,
                 budget_limit_usd, spent_usd, request_count, max_requests,
+                project_tag, owner_email, alert_80_sent, alert_100_sent,
                 expires_at, is_revoked, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, 0.0, 0, ?, ?, 0, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 0.0, 0, ?, ?, ?, 0, 0, ?, 0, ?)
             """,
             (
                 master_id,
@@ -759,6 +969,8 @@ def create_key(payload: CreateKeyRequest) -> CreateKeyOut:
                 json.dumps(cleaned_models),
                 float(payload.budget_limit_usd),
                 payload.max_requests,
+                project_tag,
+                owner_email,
                 expires_at,
                 created_at,
             ),
@@ -824,6 +1036,8 @@ def list_logs(limit: int = Query(default=50, ge=1, le=200)) -> list[RequestLogOu
             id=int(r["id"]),
             burner_key_id=r["burner_key_id"],
             burner_key_name=r["burner_key_name"],
+            project_tag=_row_get(r, "project_tag"),
+            owner_email=_row_get(r, "owner_email"),
             model=r["model"],
             status_code=int(r["status_code"]),
             error_message=r["error_message"],
@@ -834,3 +1048,159 @@ def list_logs(limit: int = Query(default=50, ge=1, le=200)) -> list[RequestLogOu
         )
         for r in rows
     ]
+
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+
+def _csv_safe_cell(value: Any) -> str:
+    """Neutralize spreadsheet formula injection in CSV cells."""
+    if value is None:
+        return ""
+    text = str(value)
+    if not text:
+        return ""
+    if text[0] in _CSV_FORMULA_PREFIXES or text.lstrip()[0:1] in _CSV_FORMULA_PREFIXES:
+        return f"'{text}"
+    return text
+
+
+@router.get("/analytics/projects", response_model=list[ProjectAnalyticsOut])
+def project_analytics() -> list[ProjectAnalyticsOut]:
+    """Aggregate spend, request counts, and key status counts grouped by project_tag."""
+    now = _now_utc()
+    with get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT project_tag, budget_limit_usd, spent_usd, request_count, expires_at,
+                   is_revoked, max_requests
+            FROM burner_keys
+            """
+        ).fetchall()
+
+    buckets: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        raw_tag = _normalize_optional_text(_row_get(row, "project_tag"))
+        tag = raw_tag or "untagged"
+        bucket = buckets.setdefault(
+            tag,
+            {
+                "project_tag": tag,
+                "total_spent_usd": 0.0,
+                "total_budget_usd": 0.0,
+                "request_count": 0,
+                "key_count": 0,
+                "active_keys": 0,
+                "revoked_keys": 0,
+                "inactive_keys": 0,
+            },
+        )
+        bucket["total_spent_usd"] += float(row["spent_usd"] or 0.0)
+        bucket["total_budget_usd"] += float(row["budget_limit_usd"] or 0.0)
+        bucket["request_count"] += int(row["request_count"] or 0)
+        bucket["key_count"] += 1
+        key_status = _compute_status(row, now)
+        if key_status == "active":
+            bucket["active_keys"] += 1
+        elif key_status == "revoked":
+            bucket["revoked_keys"] += 1
+        else:
+            bucket["inactive_keys"] += 1
+
+    results = [
+        ProjectAnalyticsOut(
+            project_tag=b["project_tag"],
+            total_spent_usd=round(b["total_spent_usd"], 6),
+            total_budget_usd=round(b["total_budget_usd"], 6),
+            request_count=b["request_count"],
+            key_count=b["key_count"],
+            active_keys=b["active_keys"],
+            revoked_keys=b["revoked_keys"],
+            inactive_keys=b["inactive_keys"],
+        )
+        for b in buckets.values()
+    ]
+    results.sort(key=lambda item: (-item.total_spent_usd, -item.request_count, item.project_tag))
+    return results
+
+
+@router.get("/export/csv")
+def export_logs_csv(
+    project_tag: str | None = Query(default=None, max_length=80),
+    limit: int = Query(default=10000, ge=1, le=100000),
+) -> Response:
+    """Export request logs and cost data as formula-injection-safe CSV."""
+    cleaned_tag = _normalize_optional_text(project_tag)
+    with get_db() as conn:
+        if cleaned_tag == "untagged":
+            rows = conn.execute(
+                """
+                SELECT id, created_at, project_tag, owner_email, burner_key_name,
+                       model, status_code, input_tokens, output_tokens, cost_usd, error_message
+                FROM request_logs
+                WHERE project_tag IS NULL OR TRIM(project_tag) = ''
+                ORDER BY id DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        elif cleaned_tag:
+            rows = conn.execute(
+                """
+                SELECT id, created_at, project_tag, owner_email, burner_key_name,
+                       model, status_code, input_tokens, output_tokens, cost_usd, error_message
+                FROM request_logs
+                WHERE project_tag = ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (cleaned_tag, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, created_at, project_tag, owner_email, burner_key_name,
+                       model, status_code, input_tokens, output_tokens, cost_usd, error_message
+                FROM request_logs
+                ORDER BY id DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(
+        [
+            "id",
+            "created_at",
+            "project_tag",
+            "owner_email",
+            "burner_key_name",
+            "model",
+            "status_code",
+            "input_tokens",
+            "output_tokens",
+            "cost_usd",
+            "error_message",
+        ]
+    )
+    for r in rows:
+        writer.writerow(
+            [
+                int(r["id"]),
+                _csv_safe_cell(r["created_at"]),
+                _csv_safe_cell(_row_get(r, "project_tag") or "untagged"),
+                _csv_safe_cell(_row_get(r, "owner_email")),
+                _csv_safe_cell(r["burner_key_name"]),
+                _csv_safe_cell(r["model"]),
+                int(r["status_code"]),
+                int(r["input_tokens"]),
+                int(r["output_tokens"]),
+                f"{round(float(r['cost_usd'] or 0.0), 6):.6f}",
+                _csv_safe_cell(r["error_message"]),
+            ]
+        )
+
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="burner-key-logs.csv"'},
+    )

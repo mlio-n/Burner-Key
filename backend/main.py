@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -87,9 +88,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             follow_redirects=False,
         )
         app.state.http_client = http_client
+        app.state.background_tasks = set()
         try:
             yield
         finally:
+            pending_tasks = list(app.state.background_tasks)
+            if pending_tasks:
+                _done, still_pending = await asyncio.wait(pending_tasks, timeout=2.0)
+                for task in still_pending:
+                    task.cancel()
+                if still_pending:
+                    await asyncio.gather(*still_pending, return_exceptions=True)
             await http_client.aclose()
 
     app = FastAPI(
