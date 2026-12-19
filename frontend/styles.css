@@ -278,6 +278,23 @@ code {
   border-radius: 7px;
 }
 
+.log-clear-btn:hover:not(:disabled) {
+  border-color: var(--red-border);
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.log-clear-btn.confirm {
+  width: auto;
+  padding: 0 9px;
+  border-color: var(--red-border);
+  background: var(--red-soft);
+  color: var(--red);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 .endpoint-pill {
   display: inline-flex;
   align-items: center;

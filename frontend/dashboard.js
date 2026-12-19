@@ -7,6 +7,7 @@
 import {
   adminLogin,
   adminLogout,
+  clearLogs,
   createKey,
   createMasterKey,
   deleteMasterKey,
@@ -94,6 +95,9 @@ const state = {
   logFilter: "all",
   logsPaused: false,
   logClearedBeforeId: 0,
+  pendingClearLogs: false,
+  clearLogsTimer: null,
+  clearingLogs: false,
   pendingBurnId: null,
   burnTimer: null,
   burningId: null,
@@ -419,7 +423,7 @@ function renderShell(root) {
               >${PAUSE_ICON}</button>
               <button
                 id="logClearBtn"
-                class="icon-btn icon-btn-sm"
+                class="icon-btn icon-btn-sm log-clear-btn"
                 type="button"
                 data-i18n-title="logs.clearTitle"
                 data-i18n-aria="logs.clearTitle"
@@ -1495,12 +1499,54 @@ export async function initDashboard() {
     }
   });
 
-  document.getElementById("logClearBtn")?.addEventListener("click", () => {
-    state.logClearedBeforeId = state.logs.reduce(
-      (maxId, l) => Math.max(maxId, Number(l.id) || 0),
-      state.logClearedBeforeId
-    );
-    renderLogs();
+  const logClearBtn = document.getElementById("logClearBtn");
+  function syncLogClearBtn() {
+    if (!logClearBtn) return;
+    logClearBtn.disabled = state.clearingLogs;
+    if (state.clearingLogs) {
+      logClearBtn.classList.add("confirm");
+      logClearBtn.textContent = t("logs.clearing");
+    } else if (state.pendingClearLogs) {
+      logClearBtn.classList.add("confirm");
+      logClearBtn.textContent = t("logs.clearConfirm");
+    } else {
+      logClearBtn.classList.remove("confirm");
+      logClearBtn.innerHTML = CLEAR_ICON;
+      logClearBtn.title = t("logs.clearTitle");
+      logClearBtn.setAttribute("aria-label", t("logs.clearTitle"));
+    }
+  }
+  syncLogClearBtn();
+
+  logClearBtn?.addEventListener("click", async () => {
+    if (state.clearingLogs) return;
+    clearTimeout(state.clearLogsTimer);
+    if (!state.pendingClearLogs) {
+      state.pendingClearLogs = true;
+      syncLogClearBtn();
+      state.clearLogsTimer = setTimeout(() => {
+        state.pendingClearLogs = false;
+        syncLogClearBtn();
+      }, BURN_CONFIRM_MS);
+      return;
+    }
+
+    state.pendingClearLogs = false;
+    state.clearingLogs = true;
+    syncLogClearBtn();
+    try {
+      await clearLogs();
+      state.logs = [];
+      state.logClearedBeforeId = 0;
+      state.logsSig = "";
+      renderLogs([]);
+      await refresh();
+    } catch (err) {
+      console.error("Clear logs failed:", err);
+    } finally {
+      state.clearingLogs = false;
+      syncLogClearBtn();
+    }
   });
 
   document.getElementById("revokeAllBtn")?.addEventListener("click", async () => {
@@ -2434,6 +2480,12 @@ Model    : ${sampleModel}
       closeEditModal();
       return;
     }
+    if (state.pendingClearLogs) {
+      clearTimeout(state.clearLogsTimer);
+      state.pendingClearLogs = false;
+      syncLogClearBtn();
+      return;
+    }
     if (state.pendingRevokeAll) {
       clearTimeout(state.revokeAllTimer);
       state.pendingRevokeAll = false;
@@ -2655,6 +2707,7 @@ Model    : ${sampleModel}
     rowSigs.clear();
     state.logsSig = "";
     syncLogPauseUi();
+    syncLogClearBtn();
     syncPublicUrlUI();
     renderKpis();
     renderProjects();

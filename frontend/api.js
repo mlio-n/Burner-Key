@@ -126,6 +126,12 @@ export function fetchLogs(limit = 30) {
   return requestJson(`/admin/logs?limit=${limit}`);
 }
 
+export function clearLogs() {
+  return requestJson("/admin/logs", {
+    method: "DELETE",
+  });
+}
+
 export function fetchProjectAnalytics() {
   return requestJson("/admin/analytics/projects");
 }

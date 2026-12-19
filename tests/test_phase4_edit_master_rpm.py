@@ -464,3 +464,91 @@ def test_rpm_limit_migration_sliding_window_and_images(tmp_path: Path) -> None:
             )
             assert r4.status_code == 200
             assert mock_post.await_count == 3
+
+
+def test_duplicate_key_names_and_permanent_clear_logs(tmp_path: Path) -> None:
+    app = create_app(_make_settings(tmp_path))
+    with TestClient(app) as client:
+        # Unauthenticated DELETE /admin/logs rejected
+        assert client.delete("/admin/logs").status_code == 401
+
+        k1 = client.post(
+            "/admin/keys",
+            headers=_auth_headers(),
+            json={
+                "name": "Alpha Key",
+                "budget_limit_usd": 1.0,
+                "ttl_minutes": 60,
+                "allowed_models": ["*"],
+            },
+        )
+        assert k1.status_code == 201
+        k1_id = k1.json()["id"]
+
+        # Duplicate name (case-insensitive / trimmed) rejected on POST
+        dup_post = client.post(
+            "/admin/keys",
+            headers=_auth_headers(),
+            json={
+                "name": "  alpha key  ",
+                "budget_limit_usd": 1.0,
+                "ttl_minutes": 60,
+                "allowed_models": ["*"],
+            },
+        )
+        assert dup_post.status_code == 409
+
+        k2 = client.post(
+            "/admin/keys",
+            headers=_auth_headers(),
+            json={
+                "name": "Beta Key",
+                "budget_limit_usd": 1.0,
+                "ttl_minutes": 60,
+                "allowed_models": ["*"],
+            },
+        )
+        assert k2.status_code == 201
+        k2_id = k2.json()["id"]
+
+        # Keeping own name on PATCH is allowed
+        same_patch = client.patch(
+            f"/admin/keys/{k2_id}",
+            headers=_auth_headers(),
+            json={"label": "Beta Key"},
+        )
+        assert same_patch.status_code == 200
+
+        # Renaming to another key's name is rejected with 409
+        dup_patch = client.patch(
+            f"/admin/keys/{k2_id}",
+            headers=_auth_headers(),
+            json={"label": "ALPHA KEY"},
+        )
+        assert dup_patch.status_code == 409
+
+        # Seed spend/log row and verify DELETE /admin/logs clears logs without touching key balance
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE burner_keys SET spent_usd = 0.25, request_count = 3 WHERE id = ?",
+                (k1_id,),
+            )
+            conn.execute(
+                """
+                INSERT INTO request_logs (burner_key_id, burner_key_name, model, status_code, created_at)
+                VALUES (?, 'Alpha Key', 'gpt-4o-mini', 200, ?)
+                """,
+                (k1_id, datetime.now(timezone.utc).isoformat()),  # noqa: UP017
+            )
+        assert len(client.get("/admin/logs", headers=_auth_headers()).json()) == 1
+
+        cleared = client.delete("/admin/logs", headers=_auth_headers())
+        assert cleared.status_code == 200
+        assert cleared.json()["deleted"] == 1
+        assert client.get("/admin/logs", headers=_auth_headers()).json() == []
+
+        keys = client.get("/admin/keys", headers=_auth_headers()).json()
+        alpha = next(k for k in keys if k["id"] == k1_id)
+        assert alpha["spent_usd"] == 0.25
+        assert alpha["request_count"] == 3
+

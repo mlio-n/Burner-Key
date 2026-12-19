@@ -231,7 +231,8 @@ export async function initSimulator() {
     const opts = savedKeys
       .map((k) => {
         const idTag = `#${String(k.id).padStart(3, "0")}`;
-        const label = `${idTag} ${k.name} · ${formatShortRemaining(k.expires_at)}`;
+        const provTag = k.provider ? ` (${k.provider})` : "";
+        const label = `${idTag} ${k.name}${provTag} · ${formatShortRemaining(k.expires_at)}`;
         return `<option value="${escapeHtml(k.apiKey)}">${escapeHtml(label)}</option>`;
       })
       .join("");

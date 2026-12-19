@@ -1196,6 +1196,17 @@ def create_key(payload: CreateKeyRequest) -> CreateKeyOut:
             if not master_exists:
                 raise HTTPException(status_code=404, detail="Master key not found.")
 
+        cleaned_name = payload.name.strip()
+        existing = conn.execute(
+            "SELECT id FROM burner_keys WHERE LOWER(TRIM(name)) = LOWER(?)",
+            (cleaned_name,),
+        ).fetchone()
+        if existing:
+            raise HTTPException(
+                status_code=409,
+                detail="A burner key with this name already exists.",
+            )
+
         project_tag = _normalize_optional_text(payload.project_tag)
         owner_email = _normalize_optional_text(payload.owner_email)
         cursor = conn.execute(
@@ -1210,7 +1221,7 @@ def create_key(payload: CreateKeyRequest) -> CreateKeyOut:
             """,
             (
                 master_id,
-                payload.name.strip(),
+                cleaned_name,
                 hash_burner_key(raw_key),
                 preview,
                 json.dumps(cleaned_models),
@@ -1327,6 +1338,16 @@ def update_key(key_id: int, payload: UpdateKeyRequest) -> KeySummaryOut:
         if not new_name:
             raise HTTPException(status_code=400, detail="Key label cannot be empty.")
 
+        dup = conn.execute(
+            "SELECT id FROM burner_keys WHERE LOWER(TRIM(name)) = LOWER(?) AND id != ?",
+            (new_name, key_id),
+        ).fetchone()
+        if dup:
+            raise HTTPException(
+                status_code=409,
+                detail="A burner key with this name already exists.",
+            )
+
         new_max_requests = (
             payload.max_requests if "max_requests" in fields_set else _row_max_requests(row)
         )
@@ -1404,6 +1425,14 @@ def revoke_key(key_id: int) -> KeySummaryOut:
             (key_id,),
         ).fetchone()
     return _row_to_summary(updated)
+
+
+@router.delete("/logs")
+def clear_logs() -> dict[str, Any]:
+    """Permanently delete all rows from request_logs without affecting key balances."""
+    with get_db() as conn:
+        cur = conn.execute("DELETE FROM request_logs")
+    return {"deleted": int(cur.rowcount)}
 
 
 @router.get("/logs", response_model=list[RequestLogOut])
