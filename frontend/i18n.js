@@ -180,7 +180,7 @@ const DICT = {
     "keys.editTitle": "Anahtarı düzenle / bütçe yükle",
     "keys.rpmBadge": "{rpm} RPM",
 
-    "edit.title": "Düzenle / Top-Up",
+    "edit.title": "Düzenle / Bütçe Ekle",
     "edit.sub": "Anahtar bütçesini artırın, süresini uzatın veya limitlerini güncelleyin.",
     "edit.label": "Etiket / Uygulama",
     "edit.projectTag": "Proje Etiketi",
@@ -243,7 +243,7 @@ const DICT = {
     "sim.blockedFallback": "İstek engellendi.",
     "sim.netFallback": "Proxy sunucusuna ulaşılamadı.",
     "sim.tagChat": "Sohbet",
-    "sim.tagKill": "Kill Switch",
+    "sim.tagKill": "Acil Durdurma",
     "sim.tagBurned": "Yanmış Anahtar",
     "sim.tagLoop": "Sonsuz Döngü",
     "sim.burnedInfo": "Geçici anahtar #{id} ({preview}) üretildi ve yakıldı. Şimdi bu anahtarla istek atılıyor…",
@@ -254,6 +254,51 @@ const DICT = {
     "sim.customModelOpt": "Özel model ID…",
     "sim.customModelPlaceholder": "Model ID yazın (örn. gemini-flash-latest)",
     "sim.noModel": "Önce geçerli bir model ID seçin veya yazın.",
+    "sim.apiKeyLabel": "Burner Anahtarı (Bearer)",
+    "sim.loopPrompt": "Ajan döngüsü deneme #{count}",
+    "plan.community": "Topluluk",
+    "plan.team": "Ekip",
+    "plan.enterprise": "Kurumsal",
+    "keys.colActions": "İşlemler",
+    "errCode.NO_KEY": "ANAHTAR_YOK",
+    "errCode.NO_MODEL": "MODEL_YOK",
+    "errCode.NETWORK": "AĞ_HATASI",
+    "errCode.DEMO": "DEMO_HATASI",
+    "errCode.authentication_error": "KİMLİK_HATASI",
+    "errCode.budget_exceeded": "BÜTÇE_AŞIMI",
+    "errCode.request_limit_exceeded": "İSTEK_LİMİTİ",
+    "errCode.rate_limit_exceeded": "HIZ_LİMİTİ",
+    "errCode.permission_error": "YETKİ_HATASI",
+    "errCode.upstream_error": "SAĞLAYICI_HATASI",
+    "errCode.upstream_unreachable": "SAĞLAYICI_ULAŞILAMADI",
+    "errCode.upstream_auth_error": "SAĞLAYICI_YETKİ_HATASI",
+    "errCode.api_error": "API_HATASI",
+    "errMsg.masterInUse": "Bu Master Key'e bağlı Burner Key'ler olduğu için silinemez.",
+    "errMsg.masterLast": "Sistemde kalan son Master Key silinemez.",
+    "errMsg.masterNotFound": "Master Key bulunamadı.",
+    "errMsg.masterDecrypt": "Master Key mevcut şifreleme anahtarıyla çözülemedi.",
+    "errMsg.keyRevokedEdit": "Yakılmış bir Burner Key düzenlenemez.",
+    "errMsg.budgetBelowSpent": "Bütçe limiti mevcut harcanan tutarın altında olamaz.",
+    "errMsg.keyRevoked": "Burner Key iptal edildi (yakıldı).",
+    "errMsg.keyExpired": "Burner Key süresi doldu.",
+    "errMsg.budgetExceeded": "Burner Key bütçe limiti aşıldı.",
+    "errMsg.requestLimitExceeded": "Burner Key istek limiti aşıldı.",
+    "errMsg.invalidKey": "Geçersiz Burner API anahtarı.",
+    "errMsg.missingKey": "Burner API anahtarı eksik.",
+    "errMsg.rateLimitExceeded": "Hız limiti aşıldı ({rpm} istek/dk).",
+    "errMsg.rateLimitGeneric": "Burner Key hız limiti aşıldı.",
+    "errMsg.upstreamError": "Sağlayıcı bir hata döndürdü.",
+    "errMsg.upstreamHttp": "Sağlayıcı hatası (HTTP {code}).",
+    "errMsg.upstreamUnreachable": "Sağlayıcıya ulaşılamadı.",
+    "errMsg.upstreamTimeout": "Sağlayıcı isteği zaman aşımına uğradı.",
+    "errMsg.upstreamAuth": "Sağlayıcı kimlik doğrulaması başarısız oldu.",
+    "errMsg.upstreamRateLimit": "Sağlayıcı hız sınırına ulaşıldı.",
+    "errMsg.modelNotFound": "İstenen model sağlayıcıda bulunamadı.",
+    "errMsg.upstreamBadRequest": "Sağlayıcı isteği reddetti.",
+    "errMsg.connVerified": "Bağlantı doğrulandı.",
+    "errMsg.mockReachable": "Mock test sunucusuna ulaşıldı.",
+    "errMsg.connTimeout": "Bağlantı zaman aşımına uğradı.",
+    "errMsg.hostUnreachable": "Sağlayıcı adresine ulaşılamadı.",
   },
   en: {
     "meta.title": "Burner Key — Control Panel",
@@ -503,6 +548,51 @@ const DICT = {
     "sim.customModelOpt": "Custom model ID…",
     "sim.customModelPlaceholder": "Enter model ID (e.g. gemini-flash-latest)",
     "sim.noModel": "Select or enter a valid model ID first.",
+    "sim.apiKeyLabel": "Authorization: Bearer",
+    "sim.loopPrompt": "Agent loop retry #{count}",
+    "plan.community": "Community",
+    "plan.team": "Team",
+    "plan.enterprise": "Enterprise",
+    "keys.colActions": "Kill Switch",
+    "errCode.NO_KEY": "NO_KEY",
+    "errCode.NO_MODEL": "NO_MODEL",
+    "errCode.NETWORK": "NETWORK",
+    "errCode.DEMO": "DEMO",
+    "errCode.authentication_error": "AUTH_ERROR",
+    "errCode.budget_exceeded": "BUDGET_EXCEEDED",
+    "errCode.request_limit_exceeded": "REQUEST_LIMIT",
+    "errCode.rate_limit_exceeded": "RATE_LIMIT",
+    "errCode.permission_error": "FORBIDDEN",
+    "errCode.upstream_error": "UPSTREAM_ERROR",
+    "errCode.upstream_unreachable": "UPSTREAM_UNREACHABLE",
+    "errCode.upstream_auth_error": "UPSTREAM_AUTH_ERROR",
+    "errCode.api_error": "API_ERROR",
+    "errMsg.masterInUse": "Cannot delete a master key that still has linked burner keys.",
+    "errMsg.masterLast": "Cannot delete the last remaining master key.",
+    "errMsg.masterNotFound": "Master key not found.",
+    "errMsg.masterDecrypt": "Master key could not be decrypted.",
+    "errMsg.keyRevokedEdit": "Cannot edit a revoked burner key.",
+    "errMsg.budgetBelowSpent": "Budget limit cannot be lower than current spent_usd.",
+    "errMsg.keyRevoked": "Burner key has been revoked.",
+    "errMsg.keyExpired": "Burner key has expired.",
+    "errMsg.budgetExceeded": "Burner key budget limit exceeded.",
+    "errMsg.requestLimitExceeded": "Burner key request limit exceeded.",
+    "errMsg.invalidKey": "Invalid burner API key.",
+    "errMsg.missingKey": "Missing burner API key.",
+    "errMsg.rateLimitExceeded": "Burner key rate limit exceeded ({rpm} RPM).",
+    "errMsg.rateLimitGeneric": "Burner key rate limit exceeded.",
+    "errMsg.upstreamError": "Upstream provider returned an error.",
+    "errMsg.upstreamHttp": "Upstream provider error (HTTP {code}).",
+    "errMsg.upstreamUnreachable": "Upstream provider is unreachable.",
+    "errMsg.upstreamTimeout": "Upstream request timed out.",
+    "errMsg.upstreamAuth": "Upstream provider authentication failed.",
+    "errMsg.upstreamRateLimit": "Upstream provider rate limit reached.",
+    "errMsg.modelNotFound": "Requested model is unavailable upstream.",
+    "errMsg.upstreamBadRequest": "Upstream provider rejected the request.",
+    "errMsg.connVerified": "Connection verified.",
+    "errMsg.mockReachable": "Mock upstream reachable.",
+    "errMsg.connTimeout": "Connection timed out.",
+    "errMsg.hostUnreachable": "Upstream host is unreachable.",
   },
 };
 
@@ -561,4 +651,52 @@ export function setLang(lang) {
 
 export function toggleLang() {
   setLang(currentLang === "tr" ? "en" : "tr");
+}
+
+const ERROR_EXACT_MAP = {
+  "Cannot delete a master key that still has linked burner keys.": "errMsg.masterInUse",
+  "Cannot delete the last remaining master key.": "errMsg.masterLast",
+  "Master key not found.": "errMsg.masterNotFound",
+  "Master key could not be decrypted.": "errMsg.masterDecrypt",
+  "Cannot edit a revoked burner key.": "errMsg.keyRevokedEdit",
+  "Budget limit cannot be lower than current spent_usd.": "errMsg.budgetBelowSpent",
+  "Burner key has been revoked.": "errMsg.keyRevoked",
+  "Burner key has expired.": "errMsg.keyExpired",
+  "Burner key budget limit exceeded.": "errMsg.budgetExceeded",
+  "Burner key request limit exceeded.": "errMsg.requestLimitExceeded",
+  "Invalid burner API key.": "errMsg.invalidKey",
+  "Missing burner API key.": "errMsg.missingKey",
+  "Missing API key.": "errMsg.missingKey",
+  "Upstream provider returned an error.": "errMsg.upstreamError",
+  "Upstream provider is unreachable.": "errMsg.upstreamUnreachable",
+  "Upstream request timed out.": "errMsg.upstreamTimeout",
+  "Upstream provider authentication failed.": "errMsg.upstreamAuth",
+  "Upstream provider rate limit reached.": "errMsg.upstreamRateLimit",
+  "Requested model is unavailable upstream.": "errMsg.modelNotFound",
+  "Upstream provider rejected the request.": "errMsg.upstreamBadRequest",
+  "Connection verified.": "errMsg.connVerified",
+  "Mock upstream reachable.": "errMsg.mockReachable",
+  "Connection timed out.": "errMsg.connTimeout",
+  "Upstream host is unreachable.": "errMsg.hostUnreachable",
+};
+
+export function localizeErrorMessage(rawMessage) {
+  const msg = String(rawMessage || "").trim();
+  if (!msg) return "";
+  const exactKey = ERROR_EXACT_MAP[msg];
+  if (exactKey) return t(exactKey);
+  const rpmMatch = msg.match(/^Burner key rate limit exceeded \((\d+) RPM\)\.?$/i);
+  if (rpmMatch) return t("errMsg.rateLimitExceeded", { rpm: rpmMatch[1] });
+  if (/^Burner key rate limit exceeded/i.test(msg)) return t("errMsg.rateLimitGeneric");
+  const httpMatch = msg.match(/^Upstream HTTP (\d+):/i);
+  if (httpMatch) return t("errMsg.upstreamHttp", { code: httpMatch[1] });
+  return msg;
+}
+
+export function localizeErrorCode(rawCode) {
+  const code = String(rawCode || "").trim();
+  if (!code) return "";
+  const key = `errCode.${code}`;
+  const table = DICT[currentLang] || DICT.en;
+  return table[key] ?? DICT.en[key] ?? code;
 }

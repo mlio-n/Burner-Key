@@ -11,7 +11,7 @@ import {
   sendMessage,
   sendMessageStream,
 } from "./api.js";
-import { applyStaticI18n, t } from "./i18n.js";
+import { applyStaticI18n, getLang, localizeErrorCode, localizeErrorMessage, t } from "./i18n.js";
 
 const VIEW_STORAGE_KEY = "burner:view";
 const DEFAULT_PROMPTS = new Set([
@@ -81,7 +81,7 @@ export async function initSimulator() {
       <div class="sim-body">
         <div class="sim-controls">
           <div class="field">
-            <label class="label" for="simApiKey"><span lang="en">Authorization: Bearer</span></label>
+            <label class="label" for="simApiKey"><span data-i18n="sim.apiKeyLabel">${escapeHtml(t("sim.apiKeyLabel"))}</span></label>
             <input id="simApiKey" class="input mono" type="text" spellcheck="false" placeholder="brk_live_…" />
           </div>
           <div class="sim-grid">
@@ -300,7 +300,8 @@ export async function initSimulator() {
       .map((ev) => {
         const cls = ev.info ? "info" : ev.ok ? "" : "err";
         const code = ev.info ? "SYS" : ev.status || "ERR";
-        const tag = ev.info || ev.ok ? ev.tag : `${ev.tag} · ${ev.errType}`;
+        const tag =
+          ev.info || ev.ok ? ev.tag : `${ev.tag} · ${localizeErrorCode(ev.errType)}`;
         return `
         <div class="ev ${cls}">
           <div class="ev-meta">
@@ -319,7 +320,9 @@ export async function initSimulator() {
   function pushEvent(entry) {
     events = [
       {
-        time: new Date().toLocaleTimeString("tr-TR", { hour12: false }),
+        time: new Date().toLocaleTimeString(getLang() === "en" ? "en-US" : "tr-TR", {
+          hour12: false,
+        }),
         ...entry,
       },
       ...events.slice(0, 29),
@@ -369,7 +372,7 @@ export async function initSimulator() {
           errType: err.code || err.type || "api_error",
           tag,
           model: targetModel,
-          text: err.message || t("sim.blockedFallback"),
+          text: localizeErrorMessage(err.message) || t("sim.blockedFallback"),
         });
       }
       window.dispatchEvent(new CustomEvent("burner:activity"));
@@ -430,7 +433,9 @@ export async function initSimulator() {
 
     setSendingState(true);
     const entry = {
-      time: new Date().toLocaleTimeString("tr-TR", { hour12: false }),
+      time: new Date().toLocaleTimeString(getLang() === "en" ? "en-US" : "tr-TR", {
+        hour12: false,
+      }),
       ok: true,
       status: 200,
       tag: t("sim.tagChat"),
@@ -459,7 +464,7 @@ export async function initSimulator() {
         const err = res.data?.error || {};
         entry.ok = false;
         entry.errType = err.code || err.type || "api_error";
-        entry.text = err.message || t("sim.blockedFallback");
+        entry.text = localizeErrorMessage(err.message) || t("sim.blockedFallback");
       }
       renderConsole();
       window.dispatchEvent(new CustomEvent("burner:activity"));
@@ -554,7 +559,7 @@ export async function initSimulator() {
       });
       const res = await runProxyCall(
         targetModel,
-        `Agent loop retry #${loopCount}`,
+        t("sim.loopPrompt", { count: loopCount }),
         t("sim.tagLoop")
       );
       inFlight = false;

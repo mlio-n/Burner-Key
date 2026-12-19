@@ -22,7 +22,7 @@ import {
   testMasterKey,
   updateKey,
 } from "./api.js";
-import { applyStaticI18n, getLang, t } from "./i18n.js";
+import { applyStaticI18n, getLang, localizeErrorMessage, t } from "./i18n.js";
 
 const EYE_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1 8s2.5-5 7-5 7 5 7 5-2.5 5-7 5-7-5-7-5z" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="1.75" fill="currentColor"/></svg>`;
 const EYE_OFF_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1 8s2.5-5 7-5 7 5 7 5-2.5 5-7 5-7-5-7-5z" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M2 14L14 2" stroke="currentColor" stroke-width="1.3"/></svg>`;
@@ -115,6 +115,7 @@ const state = {
   deleteVaultTimer: null,
   deletingVaultId: null,
   vaultActionError: "",
+  vaultErrorTimer: null,
   editingKeyId: null,
   providers: [],
   publicUrl: "http://127.0.0.1:8000",
@@ -338,7 +339,7 @@ function renderShell(root) {
                   <th data-i18n="keys.colKey">Anahtar</th>
                   <th data-i18n="keys.colQuota">Kota</th>
                   <th data-i18n="keys.colRemaining">Kalan</th>
-                  <th class="r"><span lang="en">Kill Switch</span></th>
+                  <th class="r" data-i18n="keys.colActions">Kill Switch</th>
                 </tr>
               </thead>
               <tbody id="keysTableBody">
@@ -442,7 +443,7 @@ function renderDrawer() {
       <form id="createKeyForm" class="drawer-body" autocomplete="off">
         <div class="field">
           <label class="label" for="keyName" data-i18n="drawer.nameLabel">Etiket / Uygulama</label>
-          <input id="keyName" class="input" type="text" required maxlength="80" value="Cursor BYOK Demo" />
+          <input id="keyName" class="input" type="text" required maxlength="80" placeholder="Cursor BYOK Demo" />
         </div>
 
         <div class="field-grid-2">
@@ -1036,9 +1037,14 @@ function renderKpis() {
 function renderProjects() {
   const pill = document.getElementById("planPill");
   if (pill) {
-    const label = state.plan
-      ? state.plan.charAt(0).toUpperCase() + state.plan.slice(1)
-      : "Community";
+    const planKey = `plan.${state.plan}`;
+    const localized = t(planKey);
+    const label =
+      localized !== planKey
+        ? localized
+        : state.plan
+          ? state.plan.charAt(0).toUpperCase() + state.plan.slice(1)
+          : t("plan.community");
     pill.textContent = label;
     pill.classList.toggle("is-paid", state.plan !== "community");
   }
@@ -1199,8 +1205,15 @@ function renderLogs(logs = state.logs) {
       const ok = log.status_code >= 200 && log.status_code < 300;
       const model = log.model ? modelLabel(log.model) : "-";
       const tokens = `${Number(log.input_tokens) || 0}/${Number(log.output_tokens) || 0} tok`;
-      const detail = ok ? `${model} · ${tokens}` : log.error_message || t("logs.errFallback");
-      const full = [log.burner_key_name || "-", log.model || "-", tokens, log.error_message || "OK"].join(" · ");
+      const detail = ok
+        ? `${model} · ${tokens}`
+        : localizeErrorMessage(log.error_message) || t("logs.errFallback");
+      const full = [
+        log.burner_key_name || "-",
+        log.model || "-",
+        tokens,
+        localizeErrorMessage(log.error_message) || "OK",
+      ].join(" · ");
       return `
         <tr title="${escapeHtml(full)}">
           <td class="mono muted">${formatTime(log.created_at)}</td>
@@ -1322,6 +1335,7 @@ export async function initDashboard() {
 
   function openDrawer() {
     if (!drawer || !backdrop) return;
+    setVaultActionError("");
     drawer.classList.add("is-open");
     backdrop.classList.add("is-open");
     drawer.setAttribute("aria-hidden", "false");
@@ -1332,6 +1346,7 @@ export async function initDashboard() {
 
   function closeDrawer() {
     if (!drawer || !backdrop) return;
+    setVaultActionError("");
     drawer.classList.remove("is-open");
     backdrop.classList.remove("is-open");
     drawer.setAttribute("aria-hidden", "true");
@@ -1617,22 +1632,41 @@ Model    : ${sampleModel}
     const isTesting = state.testingVaultIds.has(v.id);
     const isDeleting = state.deletingVaultId === v.id;
     const isConfirm = state.pendingDeleteVaultId === v.id;
+    const detailText = testRes ? localizeErrorMessage(testRes.detail) : "";
     const badge = testRes
-      ? `<span class="vault-test-badge mono ${testRes.ok ? "is-ok" : "is-fail"}" title="${escapeHtml(testRes.detail || "")}">${escapeHtml(
+      ? `<span class="vault-test-badge mono ${testRes.ok ? "is-ok" : "is-fail"}" title="${escapeHtml(detailText)}">${escapeHtml(
           t(testRes.ok ? "vault.testOk" : "vault.testFail", { ms: testRes.latency_ms ?? 0 })
         )}</span>`
       : "";
     const testLabel = isTesting ? t("vault.testing") : t("vault.test");
-    const delLabel = isDeleting
-      ? t("vault.deleting")
-      : isConfirm
-        ? t("vault.deleteConfirm")
-        : t("vault.delete");
+    const delBtn = isMockVault(v)
+      ? ""
+      : `<button type="button" class="vault-btn vault-btn-del ${isConfirm ? "confirm" : ""}" data-delete-vault-id="${v.id}" ${isDeleting ? "disabled" : ""}>${escapeHtml(
+          isDeleting
+            ? t("vault.deleting")
+            : isConfirm
+              ? t("vault.deleteConfirm")
+              : t("vault.delete")
+        )}</button>`;
     return `<div class="vault-row-actions">
       ${badge}
       <button type="button" class="vault-btn" data-test-vault-id="${v.id}" ${isTesting ? "disabled" : ""}>${escapeHtml(testLabel)}</button>
-      <button type="button" class="vault-btn vault-btn-del ${isConfirm ? "confirm" : ""}" data-delete-vault-id="${v.id}" ${isDeleting ? "disabled" : ""}>${escapeHtml(delLabel)}</button>
+      ${delBtn}
     </div>`;
+  }
+
+  function setVaultActionError(message = "") {
+    clearTimeout(state.vaultErrorTimer);
+    state.vaultErrorTimer = null;
+    state.vaultActionError = message;
+    syncVaultError();
+    if (message) {
+      state.vaultErrorTimer = setTimeout(() => {
+        state.vaultActionError = "";
+        state.vaultErrorTimer = null;
+        syncVaultError();
+      }, 5000);
+    }
   }
 
   function syncVaultError() {
@@ -1707,7 +1741,7 @@ Model    : ${sampleModel}
       e.stopPropagation();
       const id = Number(testBtn.dataset.testVaultId);
       if (state.testingVaultIds.has(id)) return;
-      state.vaultActionError = "";
+      setVaultActionError("");
       state.testingVaultIds.add(id);
       renderVaults();
       try {
@@ -1717,7 +1751,7 @@ Model    : ${sampleModel}
         state.vaultTests.set(id, {
           ok: false,
           latency_ms: 0,
-          detail: err?.message || "Connection test failed.",
+          detail: localizeErrorMessage(err?.message) || t("errMsg.connTimeout"),
         });
       } finally {
         state.testingVaultIds.delete(id);
@@ -1732,7 +1766,7 @@ Model    : ${sampleModel}
       e.stopPropagation();
       const id = Number(delBtn.dataset.deleteVaultId);
       if (state.deletingVaultId === id) return;
-      state.vaultActionError = "";
+      setVaultActionError("");
       clearTimeout(state.deleteVaultTimer);
       if (state.pendingDeleteVaultId !== id) {
         state.pendingDeleteVaultId = id;
@@ -1751,7 +1785,7 @@ Model    : ${sampleModel}
         state.vaultTests.delete(id);
         await loadVaults();
       } catch (err) {
-        state.vaultActionError = err?.message || t("vault.deleteErr");
+        setVaultActionError(localizeErrorMessage(err?.message) || t("vault.deleteErr"));
       } finally {
         state.deletingVaultId = null;
         renderVaults();
@@ -1789,18 +1823,23 @@ Model    : ${sampleModel}
   }
 
   bindSeg("vaultTabs", (v) => {
+    setVaultActionError("");
     state.vaultMode = v;
     syncVaultUi();
   });
 
   document.getElementById("liveSaved").addEventListener("change", (e) => {
     if (e.target.name !== "liveVault") return;
+    setVaultActionError("");
     state.liveVault = e.target.value;
     syncVaultUi();
   });
 
   document.getElementById("liveProvider").addEventListener("change", syncVaultUi);
-  document.getElementById("liveKey").addEventListener("input", syncVaultUi);
+  document.getElementById("liveKey").addEventListener("input", () => {
+    if (state.vaultActionError) setVaultActionError("");
+    syncVaultUi();
+  });
 
   document.getElementById("liveKeyEye").addEventListener("click", (e) => {
     const input = document.getElementById("liveKey");
@@ -1914,6 +1953,7 @@ Model    : ${sampleModel}
     e.preventDefault();
     const errEl = document.getElementById("formError");
     errEl.hidden = true;
+    setVaultActionError("");
 
     const ttlInfo = getResolvedTtl();
     const budgetInfo = getResolvedBudget();
@@ -1960,7 +2000,7 @@ Model    : ${sampleModel}
       selectKeyInSimulator(created.api_key, created.provider);
       await refresh();
     } catch (err) {
-      errEl.textContent = err.message || t("drawer.errCreate");
+      errEl.textContent = localizeErrorMessage(err?.message) || t("drawer.errCreate");
       errEl.hidden = false;
     } finally {
       state.submitting = false;
@@ -2205,7 +2245,7 @@ Model    : ${sampleModel}
       closeEditModal();
       await refresh();
     } catch (err) {
-      editErrEl.textContent = err?.message || t("edit.errSave");
+      editErrEl.textContent = localizeErrorMessage(err?.message) || t("edit.errSave");
       editErrEl.hidden = false;
     } finally {
       if (saveEditBtn) {
@@ -2446,7 +2486,7 @@ Model    : ${sampleModel}
     state.logs = [];
     state.vaults = [];
     state.vaultTests.clear();
-    state.vaultActionError = "";
+    setVaultActionError("");
     state.projectAnalytics = [];
     state.logsSig = "";
     renderKpis();
