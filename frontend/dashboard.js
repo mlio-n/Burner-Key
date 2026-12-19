@@ -1,6 +1,6 @@
 /**
- * Admin Control Panel: quick key generator, active key list (live TTL countdown,
- * quota meter, BURN kill switch) and live proxy logs.
+ * Admin Control Panel: slide-over key generator drawer, active key list
+ * (live TTL countdown, quota meter, Kill Switch) and live proxy logs.
  * Owner: Kerim
  */
 
@@ -15,26 +15,34 @@ import {
   revokeKey,
 } from "./api.js";
 
-const EYE_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1 8s2.5-5 7-5 7 5 7 5-2.5 5-7 5-7-5-7-5z" fill="none" stroke="currentColor" stroke-width="1.3"/><rect x="6.5" y="6.5" width="3" height="3" fill="currentColor"/></svg>`;
+const EYE_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1 8s2.5-5 7-5 7 5 7 5-2.5 5-7 5-7-5-7-5z" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="1.75" fill="currentColor"/></svg>`;
 const EYE_OFF_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1 8s2.5-5 7-5 7 5 7 5-2.5 5-7 5-7-5-7-5z" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M2 14L14 2" stroke="currentColor" stroke-width="1.3"/></svg>`;
+const PAUSE_ICON = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><rect x="3.5" y="3" width="3" height="10" rx="0.8" fill="currentColor"/><rect x="9.5" y="3" width="3" height="10" rx="0.8" fill="currentColor"/></svg>`;
+const PLAY_ICON = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M4.5 3.25v9.5l8-4.75-8-4.75Z" fill="currentColor"/></svg>`;
+const CLEAR_ICON = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3.25c0-.41.34-.75.75-.75h2.5c.41 0 .75.34.75.75V4.5m1.5 0-.6 7.6a1.25 1.25 0 0 1-1.25 1.15H6.35a1.25 1.25 0 0 1-1.25-1.15L4.5 4.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
-// Providers offered in "GERÇEK KEY" mode (mock has its own tab; custom needs a base URL).
+const KEY_TEMPLATES = {
+  quick: { name: "Hızlı Test", budget: 0.05, ttl: 15 },
+  cursor: { name: "Cursor", budget: 2.0, ttl: 120 },
+};
+
+// Providers offered in "Gerçek" mode (mock has its own tab; custom needs a base URL).
 const LIVE_EXCLUDED = new Set(["mock", "custom"]);
 
 // Every burner key may call any model; the backend treats "*" as a wildcard in check_key().
 const ALL_MODELS = ["*"];
 
 const TTL_OPTIONS = [
-  ["15M", 15],
-  ["1H", 60],
-  ["24H", 1440],
-  ["ÖZEL", "custom"],
+  ["15m", 15],
+  ["1h", 60],
+  ["24h", 1440],
+  ["Özel", "custom"],
 ];
 
 const TTL_UNITS = [
-  ["DK", "min", 1],
-  ["SAAT", "hour", 60],
-  ["GÜN", "day", 1440],
+  ["dk", "min", 1],
+  ["saat", "hour", 60],
+  ["gün", "day", 1440],
 ];
 
 const MAX_TTL_MINUTES = 43200;
@@ -44,7 +52,7 @@ const QUOTA_OPTIONS = [
   ["$0.05", 0.05],
   ["$0.50", 0.5],
   ["$5.00", 5],
-  ["ÖZEL", "custom"],
+  ["Özel", "custom"],
 ];
 
 const BURN_CONFIRM_MS = 3000;
@@ -59,13 +67,20 @@ const state = {
   submitting: false,
   filter: "active",
   keys: [],
+  logs: [],
+  logFilter: "all",
+  logsPaused: false,
+  logClearedBeforeId: 0,
   pendingBurnId: null,
   burnTimer: null,
   burningId: null,
+  pendingRevokeAll: false,
+  revokeAllTimer: null,
+  revokingAll: false,
   logsSig: "",
   // id -> raw key, persisted in localStorage (see loadRawKeys); filled in initDashboard.
   rawKeys: new Map(),
-  // Current value of the simulator's x-api-key field (sent by simulator.js via burner:sim-key).
+  // Current value of the simulator's X-API-Key field (sent by simulator.js via burner:sim-key).
   simKey: "",
   // Vault: "mock" uses the free local mock vault, "live" a real provider master key.
   vaultMode: "mock",
@@ -86,7 +101,6 @@ function escapeHtml(str) {
 }
 
 // "claude-3-5-haiku-20241022" -> "claude-3-5-haiku", "llama-3.3-70b-versatile" -> "llama-3.3-70b"
-// (display only; the full id is what gets sent to the API)
 function modelLabel(model) {
   return String(model)
     .replace(/-\d{8}$/, "")
@@ -95,6 +109,12 @@ function modelLabel(model) {
 
 function selectKeyInSimulator(apiKey) {
   window.dispatchEvent(new CustomEvent("burner:select-key", { detail: { apiKey } }));
+}
+
+function switchToSimulatorIfDashboard() {
+  if (document.body.dataset.view === "dashboard") {
+    document.querySelector('button[data-view-mode="simulator"]')?.click();
+  }
 }
 
 /* ---------- Full (raw) keys ----------
@@ -158,7 +178,7 @@ function formatTime(iso) {
 
 function formatCountdown(ms) {
   const total = Math.floor(ms / 1000);
-  if (total <= 0) return "DOLDU";
+  if (total <= 0) return "Doldu";
   if (total < 60) return `${total}sn`;
   if (total < 3600) {
     const m = Math.floor(total / 60);
@@ -209,145 +229,36 @@ function segButtons(options, current) {
 
 function renderShell(root) {
   root.innerHTML = `
-    <div class="dash">
-      <section class="panel panel-tool">
-        <header class="panel-head">
-          <span><span class="idx">01</span>Anahtar Üret</span>
-          <span class="muted">POST /admin/keys</span>
-        </header>
-
-        <form id="createKeyForm" class="panel-body pad" autocomplete="off">
-          <div class="field">
-            <label class="label" for="keyName">Etiket / Uygulama</label>
-            <input id="keyName" class="input" type="text" required maxlength="80" value="Cursor BYOK Demo" />
-          </div>
-
-          <div class="field">
-            <div class="label"><span>Kasa (Master Key)</span><b id="vaultBadge" class="badge">MOCK</b></div>
-            <div id="vaultTabs" class="seg full" role="group" aria-label="Kasa modu">
-              <button type="button" data-val="mock" aria-pressed="true">Mock Test</button>
-              <button type="button" data-val="live" aria-pressed="false">Gerçek Key</button>
-            </div>
-            <div id="vaultMockPane" class="vault-pane">
-              <div id="vaultList" class="opts one">
-                <div class="opt"><span class="txt muted">Yükleniyor…</span></div>
-              </div>
-            </div>
-            <div id="vaultLivePane" class="vault-pane" hidden>
-              <div id="liveSaved" class="opts one"></div>
-              <div id="liveNewRow" class="live-new">
-                <select id="liveProvider" class="select" aria-label="Sağlayıcı"></select>
-                <div class="secret-row">
-                  <input
-                    id="liveKey"
-                    class="input mono"
-                    type="password"
-                    autocomplete="off"
-                    spellcheck="false"
-                    placeholder="Master API key"
-                    aria-label="Gerçek master API key"
-                  />
-                  <button id="liveKeyEye" class="eye" type="button" aria-label="Anahtarı göster" aria-pressed="false">${EYE_ICON}</button>
-                </div>
-              </div>
-              <p class="hint">Key yerel backend'de şifrelenip saklanır, tarayıcıda tutulmaz. Gerçek key ile yapılan istekler kredi harcar.</p>
-            </div>
-          </div>
-
-          <div class="field">
-            <div class="label"><span>Süre (TTL)</span><b id="ttlReadout"></b></div>
-            <div id="ttlSeg" class="seg full" role="group" aria-label="Süre">
-              ${segButtons(TTL_OPTIONS, state.ttlCustom ? "custom" : state.ttl)}
-            </div>
-            <div id="ttlCustomRow" class="custom-row" hidden>
-              <input
-                id="ttlCustomVal"
-                class="custom-num mono"
-                type="number"
-                min="1"
-                step="1"
-                value="30"
-                inputmode="numeric"
-                aria-label="Özel süre değeri"
-              />
-              <div id="ttlUnitSeg" class="seg custom-units" role="group" aria-label="Süre birimi">
-                ${TTL_UNITS.map(
-                  ([label, key]) =>
-                    `<button type="button" data-val="${key}" aria-pressed="${key === state.ttlUnit}">${label}</button>`
-                ).join("")}
-              </div>
-            </div>
-          </div>
-
-          <div class="field">
-            <div class="label"><span>Kota (USD)</span><b id="quotaReadout"></b></div>
-            <div id="quotaSeg" class="seg full compact" role="group" aria-label="Kota">
-              ${segButtons(QUOTA_OPTIONS, state.budgetCustom ? "custom" : state.budget)}
-            </div>
-            <div id="quotaCustomRow" class="custom-row custom-row-prefix" hidden>
-              <span class="custom-prefix" aria-hidden="true">$</span>
-              <input
-                id="quotaCustomVal"
-                class="custom-num mono"
-                type="number"
-                step="0.001"
-                min="0.001"
-                placeholder="0.25"
-                inputmode="decimal"
-                aria-label="Özel kota tutarı (USD)"
-              />
-            </div>
-          </div>
-
-
-          <p id="formError" class="form-error" hidden></p>
-
-          <button id="createKeyBtn" type="submit" class="btn-primary">
-            <span>ANAHTAR ÜRET</span><span aria-hidden="true">↵</span>
-          </button>
-
-          <section id="newKeyBanner" class="reveal" hidden>
-            <div class="reveal-head">
-              <span>TEK SEFERLİK · ŞİMDİ KOPYALA</span>
-              <button id="closeBannerBtn" type="button" aria-label="Kapat">×</button>
-            </div>
-            <div class="reveal-rows">
-              <div class="reveal-row">
-                <div class="reveal-meta"><span>API KEY</span></div>
-                <div class="reveal-line">
-                  <code id="newKeyValue" class="reveal-code" title="Kopyalamak için tıkla"></code>
-                  <button id="copyNewKeyBtn" class="reveal-copy" type="button" data-copy-kind="key">KOPYALA</button>
-                </div>
-              </div>
-              <div class="reveal-row">
-                <div class="reveal-meta"><span>BASE URL</span><span class="muted">Chatbox / Cursor / Cline</span></div>
-                <div class="reveal-line">
-                  <code id="revealBaseUrlVal" class="reveal-code" title="Kopyalamak için tıkla"></code>
-                  <button class="reveal-copy" type="button" data-copy-kind="base">KOPYALA</button>
-                </div>
-              </div>
-              <div class="reveal-row">
-                <div class="reveal-meta"><span>ENDPOINT</span><span class="muted">BetterGPT vb.</span></div>
-                <div class="reveal-line">
-                  <code id="revealEndpointVal" class="reveal-code" title="Kopyalamak için tıkla"></code>
-                  <button class="reveal-copy" type="button" data-copy-kind="endpoint">KOPYALA</button>
-                </div>
-              </div>
-            </div>
-            <div class="seg full">
-              <button id="sendToSimBtn" type="button">Simülatöre →</button>
-            </div>
-          </section>
-        </form>
+    <div class="dash-wrap">
+      <section class="kpi-strip" aria-label="Özet metrikler">
+        <article class="kpi-card">
+          <span class="kpi-label">Aktif Anahtar</span>
+          <strong id="kpiActiveKeys" class="kpi-val mono">0</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Toplam Harcama ($)</span>
+          <strong id="kpiTotalSpent" class="kpi-val mono">$0.0000</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Kalan Bütçe ($)</span>
+          <strong id="kpiRemainingBudget" class="kpi-val mono">$0.0000</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label">Engellenen İstek (401/429)</span>
+          <strong id="kpiBlockedRequests" class="kpi-val mono">0</strong>
+        </article>
       </section>
 
-      <div class="dash-right">
-        <section class="panel">
+      <div class="dash-main">
+        <section class="panel panel-keys">
           <header class="panel-head">
-            <span><span class="idx">02</span>Anahtarlar</span>
-            <div id="keyFilter" class="seg" role="group" aria-label="Filtre">
-              <button type="button" data-val="active" aria-pressed="true">Aktif <span id="countActive">0</span></button>
-              <button type="button" data-val="all" aria-pressed="false">Tümü <span id="countAll">0</span></button>
+            <h2>Anahtarlar</h2>
+            <div class="panel-actions">
+              <button id="revokeAllBtn" type="button" class="btn-revoke-all" hidden>Tümünü İptal Et</button>
+              <div id="keyFilter" class="seg" role="group" aria-label="Anahtar filtresi">
+                <button type="button" data-val="active" aria-pressed="true">Aktif <span class="seg-count" id="countActive">0</span></button>
+                <button type="button" data-val="all" aria-pressed="false">Tümü <span class="seg-count" id="countAll">0</span></button>
+              </div>
             </div>
           </header>
           <div class="panel-body">
@@ -357,20 +268,56 @@ function renderShell(root) {
                   <th>Anahtar</th>
                   <th>Kota</th>
                   <th>Kalan</th>
-                  <th class="r">Kill Switch</th>
+                  <th class="r"><span lang="en">Kill Switch</span></th>
                 </tr>
               </thead>
               <tbody id="keysTableBody">
-                <tr class="empty"><td colspan="4">YÜKLENİYOR…</td></tr>
+                <tr class="empty"><td colspan="4">Yükleniyor…</td></tr>
               </tbody>
             </table>
           </div>
         </section>
 
+        <div
+          id="dashResizer"
+          class="col-resizer"
+          role="separator"
+          tabindex="0"
+          aria-orientation="vertical"
+          aria-label="Anahtarlar ile Canlı Loglar arasındaki genişlik"
+          aria-valuemin="30"
+          aria-valuemax="70"
+          hidden
+        ></div>
+
         <section class="panel panel-log">
           <header class="panel-head">
-            <span><span class="idx">03</span>Canlı Log</span>
-            <span class="muted">GET /admin/logs · 2s</span>
+            <div class="panel-title-group">
+              <h2>Canlı Loglar</h2>
+              <span id="livePill" class="live-pill"><span class="pulse-dot" aria-hidden="true"></span><span id="livePillText">Canlı</span></span>
+            </div>
+            <div class="log-controls">
+              <div id="logFilter" class="seg seg-xs" role="group" aria-label="Log durum filtresi">
+                <button type="button" data-val="all" aria-pressed="true">Tümü</button>
+                <button type="button" data-val="2xx" aria-pressed="false">200</button>
+                <button type="button" data-val="4xx" aria-pressed="false">4xx</button>
+              </div>
+              <button
+                id="logPauseBtn"
+                class="icon-btn icon-btn-sm"
+                type="button"
+                aria-pressed="false"
+                title="Akışı Duraklat"
+                aria-label="Akışı Duraklat"
+              >${PAUSE_ICON}</button>
+              <button
+                id="logClearBtn"
+                class="icon-btn icon-btn-sm"
+                type="button"
+                title="Logları Temizle"
+                aria-label="Logları Temizle"
+              >${CLEAR_ICON}</button>
+            </div>
           </header>
           <div class="panel-body">
             <table class="tbl log-tbl">
@@ -384,7 +331,7 @@ function renderShell(root) {
                 </tr>
               </thead>
               <tbody id="logsTableBody">
-                <tr class="empty"><td colspan="5">HENÜZ İSTEK YOK</td></tr>
+                <tr class="empty"><td colspan="5">Henüz istek yok</td></tr>
               </tbody>
             </table>
           </div>
@@ -394,25 +341,181 @@ function renderShell(root) {
   `;
 }
 
+function renderDrawer() {
+  const host = document.getElementById("drawer-root");
+  if (!host) return;
+
+  host.innerHTML = `
+    <div id="drawerBackdrop" class="drawer-backdrop" aria-hidden="true"></div>
+    <aside
+      id="keyDrawer"
+      class="drawer"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="drawerTitle"
+      aria-hidden="true"
+    >
+      <header class="drawer-head">
+        <div>
+          <h2 id="drawerTitle">Yeni Anahtar</h2>
+          <p class="drawer-sub">Bütçe ve süre kısıtlı geçici erişim anahtarı oluşturun.</p>
+        </div>
+        <button id="closeDrawerBtn" class="icon-btn" type="button" aria-label="Kapat" title="Kapat (Esc)">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </header>
+
+      <form id="createKeyForm" class="drawer-body" autocomplete="off">
+        <div class="field">
+          <label class="label" for="keyName">Etiket / Uygulama</label>
+          <input id="keyName" class="input" type="text" required maxlength="80" value="Cursor BYOK Demo" />
+        </div>
+
+        <div class="field">
+          <div class="label">
+            <span>Kasa (Master Key)</span>
+            <span id="vaultBadge" class="badge">Mock</span>
+          </div>
+          <div id="vaultTabs" class="seg full" role="group" aria-label="Kasa modu">
+            <button type="button" data-val="mock" aria-pressed="true">Mock</button>
+            <button type="button" data-val="live" aria-pressed="false">Gerçek</button>
+          </div>
+          <div id="vaultMockPane" class="vault-pane">
+            <div id="vaultList" class="opts one">
+              <div class="opt"><span class="txt muted">Yükleniyor…</span></div>
+            </div>
+          </div>
+          <div id="vaultLivePane" class="vault-pane" hidden>
+            <div id="liveSaved" class="opts one"></div>
+            <div id="liveNewRow" class="live-new">
+              <select id="liveProvider" class="select" aria-label="Sağlayıcı"></select>
+              <div class="secret-row">
+                <input
+                  id="liveKey"
+                  class="input mono"
+                  type="password"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Master API Key"
+                  aria-label="Gerçek master API anahtarı"
+                />
+                <button id="liveKeyEye" class="eye" type="button" aria-label="Anahtarı göster" aria-pressed="false">${EYE_ICON}</button>
+              </div>
+            </div>
+            <p class="hint">Anahtar yerel backend'de şifrelenip saklanır, tarayıcıda tutulmaz. Gerçek anahtar ile yapılan istekler kredi harcar.</p>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label"><span>Süre (TTL)</span><b id="ttlReadout"></b></div>
+          <div id="ttlSeg" class="seg full" role="group" aria-label="Süre">
+            ${segButtons(TTL_OPTIONS, state.ttlCustom ? "custom" : state.ttl)}
+          </div>
+          <div id="ttlCustomRow" class="custom-row" hidden>
+            <input
+              id="ttlCustomVal"
+              class="custom-num mono"
+              type="number"
+              min="1"
+              step="1"
+              value="30"
+              inputmode="numeric"
+              aria-label="Özel süre değeri"
+            />
+            <div id="ttlUnitSeg" class="seg custom-units" role="group" aria-label="Süre birimi">
+              ${TTL_UNITS.map(
+                ([label, key]) =>
+                  `<button type="button" data-val="${key}" aria-pressed="${key === state.ttlUnit}">${label}</button>`
+              ).join("")}
+            </div>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label"><span>Kota (USD)</span><b id="quotaReadout"></b></div>
+          <div id="quotaSeg" class="seg full compact" role="group" aria-label="Kota">
+            ${segButtons(QUOTA_OPTIONS, state.budgetCustom ? "custom" : state.budget)}
+          </div>
+          <div id="quotaCustomRow" class="custom-row custom-row-prefix" hidden>
+            <span class="custom-prefix" aria-hidden="true">$</span>
+            <input
+              id="quotaCustomVal"
+              class="custom-num mono"
+              type="number"
+              step="0.001"
+              min="0.001"
+              placeholder="0.25"
+              inputmode="decimal"
+              aria-label="Özel kota tutarı (USD)"
+            />
+          </div>
+        </div>
+
+        <p id="formError" class="form-error" hidden></p>
+
+        <button id="createKeyBtn" type="submit" class="btn-primary btn-block">
+          <span>Anahtar Üret</span>
+          <span aria-hidden="true">↵</span>
+        </button>
+
+        <section id="newKeyBanner" class="reveal" hidden>
+          <div class="reveal-head">
+            <span>Tek Seferlik · Şimdi Kopyala</span>
+            <button id="closeBannerBtn" class="reveal-close" type="button" aria-label="Kapat">×</button>
+          </div>
+          <div class="reveal-rows">
+            <div class="reveal-row">
+              <div class="reveal-meta"><span lang="en">API Key</span></div>
+              <div class="reveal-line">
+                <code id="newKeyValue" class="reveal-code" title="Kopyalamak için tıkla"></code>
+                <button id="copyNewKeyBtn" class="reveal-copy" type="button" data-copy-kind="key">Kopyala</button>
+              </div>
+            </div>
+            <div class="reveal-row">
+              <div class="reveal-meta"><span lang="en">Base URL</span><span class="muted">Chatbox / Cursor / Cline</span></div>
+              <div class="reveal-line">
+                <code id="revealBaseUrlVal" class="reveal-code" title="Kopyalamak için tıkla"></code>
+                <button class="reveal-copy" type="button" data-copy-kind="base">Kopyala</button>
+              </div>
+            </div>
+            <div class="reveal-row">
+              <div class="reveal-meta"><span lang="en">Endpoint</span><span class="muted">BetterGPT vb.</span></div>
+              <div class="reveal-line">
+                <code id="revealEndpointVal" class="reveal-code" title="Kopyalamak için tıkla"></code>
+                <button class="reveal-copy" type="button" data-copy-kind="endpoint">Kopyala</button>
+              </div>
+            </div>
+          </div>
+          <div class="reveal-footer">
+            <button id="sendToSimBtn" type="button" class="btn-secondary">Simülatöre Aktar →</button>
+          </div>
+        </section>
+      </form>
+    </aside>
+  `;
+}
+
 function getResolvedTtl() {
   if (!state.ttlCustom) {
-    return { valid: true, minutes: state.ttl, readout: `${state.ttl} DK` };
+    return { valid: true, minutes: state.ttl, readout: `${state.ttl} dk` };
   }
   const input = document.getElementById("ttlCustomVal");
   const raw = input ? input.value.trim() : "";
   if (!raw) {
-    return { valid: false, minutes: null, readout: "GEÇERSİZ" };
+    return { valid: false, minutes: null, readout: "Geçersiz" };
   }
   const val = Number(raw);
   if (!Number.isFinite(val) || val <= 0 || !Number.isInteger(val)) {
-    return { valid: false, minutes: null, readout: "GEÇERSİZ" };
+    return { valid: false, minutes: null, readout: "Geçersiz" };
   }
   const [unitLabel, , multiplier] = TTL_UNITS.find(([, key]) => key === state.ttlUnit) || TTL_UNITS[0];
   const minutes = val * multiplier;
   if (minutes > MAX_TTL_MINUTES) {
-    return { valid: false, minutes: null, readout: "MAX 30 GÜN" };
+    return { valid: false, minutes: null, readout: "Maks. 30 gün" };
   }
-  const readout = state.ttlUnit === "min" ? `${val} DK` : `${val} ${unitLabel} (${minutes} DK)`;
+  const readout = state.ttlUnit === "min" ? `${val} dk` : `${val} ${unitLabel} (${minutes} dk)`;
   return { valid: true, minutes, readout };
 }
 
@@ -423,11 +526,11 @@ function getResolvedBudget() {
   const input = document.getElementById("quotaCustomVal");
   const raw = input ? input.value.trim() : "";
   if (!raw) {
-    return { valid: false, budget: null, readout: "TUTAR GİRİN" };
+    return { valid: false, budget: null, readout: "Tutar girin" };
   }
   const val = Number(raw);
   if (!Number.isFinite(val) || val <= 0) {
-    return { valid: false, budget: null, readout: "GEÇERSİZ" };
+    return { valid: false, budget: null, readout: "Geçersiz" };
   }
   return { valid: true, budget: val, readout: formatUsdReadout(val) };
 }
@@ -438,6 +541,7 @@ function syncCustomControls() {
   const ttlReadout = document.getElementById("ttlReadout");
   const quotaReadout = document.getElementById("quotaReadout");
   const btn = document.getElementById("createKeyBtn");
+  if (!ttlRow || !quotaRow || !ttlReadout || !quotaReadout || !btn) return;
 
   ttlRow.hidden = !state.ttlCustom;
   quotaRow.hidden = !state.budgetCustom;
@@ -459,6 +563,7 @@ function syncCustomControls() {
 
 function bindSeg(id, onPick) {
   const seg = document.getElementById(id);
+  if (!seg) return;
   seg.addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-val]");
     if (!btn) return;
@@ -476,41 +581,40 @@ function statusCell(k) {
     )}"></span>`;
   }
   const map = {
-    revoked: ["st st-burned", "BURNED"],
-    expired: ["st st-dead", "EXPIRED"],
-    budget_exceeded: ["st st-quota", "QUOTA"],
+    revoked: ["st st-burned", "Yakıldı"],
+    expired: ["st st-dead", "Süresi Doldu"],
+    budget_exceeded: ["st st-quota", "Kota Doldu"],
   };
-  const [cls, label] = map[k.status] || ["st st-dead", String(k.status).toUpperCase()];
+  const [cls, label] = map[k.status] || ["st st-dead", String(k.status)];
   return `<span class="${cls}">${escapeHtml(label)}</span>`;
 }
 
 function burnButton(k) {
   if (k.is_revoked) {
-    return `<button class="burn" type="button" disabled><span>BURNED</span></button>`;
+    return `<button class="burn" type="button" disabled>Yakıldı</button>`;
   }
   if (state.burningId === k.id) {
-    return `<button class="burn confirm" type="button" disabled><span>BURNING…</span></button>`;
+    return `<button class="burn confirm" type="button" disabled>Yakılıyor…</button>`;
   }
   if (state.pendingBurnId === k.id) {
-    return `<button class="burn confirm" type="button" data-burn-id="${k.id}"><span>CONFIRM BURN?</span></button>`;
+    return `<button class="burn confirm" type="button" data-burn-id="${k.id}">Onayla?</button>`;
   }
   return `<button class="burn" type="button" data-burn-id="${k.id}" aria-label="${escapeHtml(
     k.name
-  )} anahtarını yak"><span>BURN</span></button>`;
+  )} anahtarını yak">Yak</button>`;
 }
 
-// TEST is only "used up" when this exact key is already in the simulator's x-api-key field.
-// aria-disabled (not disabled) so the explanatory tooltip still shows on hover.
+// Test is only "used up" when this exact key is already in the simulator's X-API-Key field.
 function testButton(k) {
   if (k.status !== "active") return "";
   const raw = rawKeyFor(k);
   if (!raw) {
-    return `<button class="mini is-off" type="button" aria-disabled="true" title="Tam anahtar bu tarayıcıda kayıtlı değil">TEST →</button>`;
+    return `<button class="mini is-off" type="button" aria-disabled="true" title="Tam anahtar bu tarayıcıda kayıtlı değil">Test →</button>`;
   }
   if (state.simKey === raw) {
-    return `<button class="mini is-loaded" type="button" aria-disabled="true" title="Bu anahtar simülatörde yüklü">YÜKLÜ ✓</button>`;
+    return `<button class="mini is-loaded" type="button" aria-disabled="true" title="Bu anahtar simülatörde yüklü">Yüklü ✓</button>`;
   }
-  return `<button class="mini" type="button" data-test-id="${k.id}" title="Anahtarı simülatöre aktar">TEST →</button>`;
+  return `<button class="mini" type="button" data-test-id="${k.id}" title="Anahtarı simülatöre aktar">Test →</button>`;
 }
 
 function rowHtml(k) {
@@ -520,32 +624,30 @@ function rowHtml(k) {
   let on = Math.round((pct / 100) * METER_CELLS);
   if (spent > 0 && on === 0) on = 1;
   const cells = Array.from({ length: METER_CELLS }, (_, i) => `<i class="${i < on ? "on" : ""}"></i>`).join("");
-  const provider = k.provider ? ` · ${escapeHtml(String(k.provider).toUpperCase())}` : "";
+  const provider = k.provider ? ` · ${escapeHtml(String(k.provider))}` : "";
   const expiryTitle = formatExpiryTooltip(k.expires_at);
 
   return `
     <td class="kcell">
-      <div class="k-name" title="${escapeHtml(k.name)}"><span class="k-id">#${String(k.id).padStart(
+      <div class="k-name" title="${escapeHtml(k.name)}"><span class="k-id mono">#${String(k.id).padStart(
         3,
         "0"
       )}</span><span class="k-name-text">${escapeHtml(k.name)}</span></div>
-      <div class="sub"><button type="button" class="kpreview${rawKeyFor(k) ? "" : " is-masked"}" data-key-id="${
+      <div class="sub"><button type="button" class="kpreview mono${rawKeyFor(k) ? "" : " is-masked"}" data-key-id="${
         k.id
-      }" aria-label="Tam anahtarı göster ve kopyala">${escapeHtml(k.key_preview)}</button>${provider}</div>
+      }" aria-label="Tam anahtarı göster ve kopyala">${escapeHtml(k.key_preview)}</button><span class="provider-tag">${provider}</span></div>
     </td>
     <td class="nowrap">
       <div class="meter ${pct >= 80 ? "hot" : ""}" title="%${pct.toFixed(1)}">${cells}</div>
-      <div class="sub">$${spent.toFixed(4)} / $${budget.toFixed(4)}</div>
-      <div class="sub num">${Math.round(pct)}% · ${Number(k.request_count) || 0} İST</div>
+      <div class="sub mono">$${spent.toFixed(4)} / $${budget.toFixed(4)}</div>
+      <div class="sub num">${Math.round(pct)}% · ${Number(k.request_count) || 0} istek</div>
     </td>
     <td class="nowrap"${expiryTitle ? ` title="${escapeHtml(expiryTitle)}"` : ""}>${statusCell(k)}</td>
     <td class="r nowrap"><div class="row-actions">${testButton(k)}${burnButton(k)}</div></td>
   `;
 }
 
-/* ---------- Key hover reveal + click-to-copy ----------
-   One fixed-position popover on <body>: it never shifts the table and isn't clipped by the
-   scrolling panel. Shown on hover/focus of a .kpreview, clicking copies the full key. */
+/* ---------- Key hover reveal + click-to-copy ---------- */
 
 let keyPop = null;
 let keyPopAnchor = null;
@@ -558,7 +660,7 @@ function ensureKeyPop() {
   keyPop.className = "key-pop";
   keyPop.setAttribute("role", "tooltip");
   keyPop.hidden = true;
-  keyPop.innerHTML = `<code class="key-pop-val"></code><span class="key-pop-hint"></span>`;
+  keyPop.innerHTML = `<code class="key-pop-val mono"></code><span class="key-pop-hint"></span>`;
   document.body.appendChild(keyPop);
   return keyPop;
 }
@@ -575,9 +677,9 @@ function setKeyPopContent(el, copied = false) {
   pop.classList.toggle("is-copied", copied);
   pop.querySelector(".key-pop-val").textContent = raw || (row ? row.key_preview : "");
   pop.querySelector(".key-pop-hint").textContent = copied
-    ? "✓ KOPYALANDI"
+    ? "✓ Kopyalandı"
     : raw
-      ? "TIKLA → KOPYALA"
+      ? "Kopyalamak için tıkla"
       : "Tam anahtar bu tarayıcıda kayıtlı değil";
 }
 
@@ -587,8 +689,8 @@ function positionKeyPop(el) {
   const w = pop.offsetWidth;
   const h = pop.offsetHeight;
   const left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8));
-  const below = r.bottom + 4;
-  const top = below + h > window.innerHeight - 8 ? r.top - h - 4 : below;
+  const below = r.bottom + 6;
+  const top = below + h > window.innerHeight - 8 ? r.top - h - 6 : below;
   pop.style.left = `${left}px`;
   pop.style.top = `${top}px`;
 }
@@ -619,7 +721,7 @@ async function copyKeyFromPreview(el) {
   try {
     await navigator.clipboard.writeText(raw);
   } catch {
-    keyPop.querySelector(".key-pop-hint").textContent = "KOPYALANAMADI";
+    keyPop.querySelector(".key-pop-hint").textContent = "Kopyalanamadı";
     return;
   }
   setKeyPopContent(el, true);
@@ -638,10 +740,49 @@ function sortedKeys() {
   });
 }
 
+function renderKpis() {
+  const activeKeys = state.keys.filter((k) => k.status === "active");
+  const totalSpent = state.keys.reduce((sum, k) => sum + (Number(k.spent_usd) || 0), 0);
+  const remainingBudget = activeKeys.reduce(
+    (sum, k) => sum + Math.max(0, (Number(k.budget_limit_usd) || 0) - (Number(k.spent_usd) || 0)),
+    0
+  );
+  const blockedCount = state.logs.filter(
+    (l) => l.status_code === 401 || l.status_code === 429
+  ).length;
+
+  const activeEl = document.getElementById("kpiActiveKeys");
+  const spentEl = document.getElementById("kpiTotalSpent");
+  const remEl = document.getElementById("kpiRemainingBudget");
+  const blockedEl = document.getElementById("kpiBlockedRequests");
+
+  if (activeEl) activeEl.textContent = String(activeKeys.length);
+  if (spentEl) spentEl.textContent = `$${totalSpent.toFixed(4)}`;
+  if (remEl) remEl.textContent = `$${remainingBudget.toFixed(4)}`;
+  if (blockedEl) blockedEl.textContent = String(blockedCount);
+}
+
+function syncRevokeAllBtn() {
+  const btn = document.getElementById("revokeAllBtn");
+  if (!btn) return;
+  const activeCount = state.keys.filter((k) => k.status === "active").length;
+  btn.hidden = activeCount === 0;
+  btn.disabled = state.revokingAll;
+  btn.classList.toggle("confirm", state.pendingRevokeAll);
+  if (state.revokingAll) {
+    btn.textContent = "İptal Ediliyor…";
+  } else if (state.pendingRevokeAll) {
+    btn.textContent = `Emin misin? (${activeCount})`;
+  } else {
+    btn.textContent = "Tümünü İptal Et";
+  }
+}
+
 function renderKeys() {
   const activeCount = state.keys.filter((k) => k.status === "active").length;
   document.getElementById("countActive").textContent = activeCount;
   document.getElementById("countAll").textContent = state.keys.length;
+  syncRevokeAllBtn();
 
   const tbody = document.getElementById("keysTableBody");
   const list = sortedKeys();
@@ -650,15 +791,21 @@ function renderKeys() {
     rowSigs.clear();
     tbody.innerHTML = `<tr class="empty"><td colspan="4">${
       state.keys.length
-        ? `AKTİF ANAHTAR YOK · <button type="button" class="link-btn" data-goto-all>TÜMÜ SEKMESİNE BAKIN</button>`
-        : "HENÜZ ANAHTAR YOK · SOLDAN ÜRETİN"
+        ? `Aktif anahtar yok · <button type="button" class="link-btn" data-goto-all>Tümü sekmesine bakın</button>`
+        : `<div class="empty-box">
+             <p class="empty-msg">Henüz anahtar yok. Hazır şablonla tek tıkla oluşturun veya <button type="button" class="link-btn" data-open-drawer>özel anahtar üretin</button>.</p>
+             <div class="empty-templates">
+               <button type="button" class="tpl-btn" data-template="quick">Hızlı Test · <span class="mono">$0.05 / 15dk</span></button>
+               <button type="button" class="tpl-btn" data-template="cursor">Cursor · <span class="mono">$2.00 / 2sa</span></button>
+             </div>
+           </div>`
     }</td></tr>`;
     return;
   }
 
   tbody.querySelectorAll("tr.empty").forEach((tr) => tr.remove());
 
-  // Update rows in place so hover, focus and the BURN confirm state survive the 2s refresh.
+  // Update rows in place so hover, focus and the confirm state survive the 2s refresh.
   const wanted = new Set(list.map((k) => String(k.id)));
   tbody.querySelectorAll("tr[data-id]").forEach((tr) => {
     if (!wanted.has(tr.dataset.id)) {
@@ -716,32 +863,41 @@ function tickCountdowns(force = false) {
 
 /* ---------- Logs ---------- */
 
-function renderLogs(logs) {
-  const sig = JSON.stringify(logs);
+function renderLogs(logs = state.logs) {
+  const visible = logs.filter((log) => {
+    if ((Number(log.id) || 0) <= state.logClearedBeforeId) return false;
+    const code = Number(log.status_code) || 0;
+    if (state.logFilter === "2xx") return code >= 200 && code < 300;
+    if (state.logFilter === "4xx") return code >= 400 && code < 500;
+    return true;
+  });
+
+  const sig = `${state.logFilter}:${state.logClearedBeforeId}:${JSON.stringify(visible)}`;
   if (sig === state.logsSig) return;
   state.logsSig = sig;
 
   const tbody = document.getElementById("logsTableBody");
-  if (!logs.length) {
-    tbody.innerHTML = `<tr class="empty"><td colspan="5">HENÜZ İSTEK YOK</td></tr>`;
+  if (!visible.length) {
+    tbody.innerHTML = `<tr class="empty"><td colspan="5">${
+      state.logFilter === "all" ? "Henüz istek yok" : "Bu filtreye uygun istek yok"
+    }</td></tr>`;
     return;
   }
 
-  tbody.innerHTML = logs
+  tbody.innerHTML = visible
     .map((log) => {
       const ok = log.status_code >= 200 && log.status_code < 300;
       const model = log.model ? modelLabel(log.model) : "-";
       const tokens = `${Number(log.input_tokens) || 0}/${Number(log.output_tokens) || 0} tok`;
-      // Success rows show model + tokens; failures show the proxy's reason. Full line in the tooltip.
       const detail = ok ? `${model} · ${tokens}` : log.error_message || "Hata";
       const full = [log.burner_key_name || "-", log.model || "-", tokens, log.error_message || "OK"].join(" · ");
       return `
         <tr title="${escapeHtml(full)}">
           <td class="mono muted">${formatTime(log.created_at)}</td>
-          <td><span class="code ${ok ? "" : "err"}">${escapeHtml(log.status_code)}</span></td>
+          <td><span class="code mono ${ok ? "" : "err"}">${escapeHtml(log.status_code)}</span></td>
           <td class="trunc-s">${escapeHtml(log.burner_key_name || "-")}</td>
-          <td class="trunc ${ok ? "mono muted" : ""}">${escapeHtml(detail)}</td>
-          <td class="r mono">$${Number(log.cost_usd || 0).toFixed(5)}</td>
+          <td class="trunc ${ok ? "muted" : ""}">${escapeHtml(detail)}</td>
+          <td class="r mono cost">$${Number(log.cost_usd || 0).toFixed(5)}</td>
         </tr>
       `;
     })
@@ -755,9 +911,42 @@ export async function initDashboard() {
   if (!root) return;
   state.rawKeys = loadRawKeys();
   renderShell(root);
+  renderDrawer();
   syncCustomControls();
 
   let latestCreatedKey = "";
+
+  const drawer = document.getElementById("keyDrawer");
+  const backdrop = document.getElementById("drawerBackdrop");
+  const openDrawerBtn = document.getElementById("openKeyDrawerBtn");
+  const closeDrawerBtn = document.getElementById("closeDrawerBtn");
+
+  function isDrawerOpen() {
+    return drawer?.classList.contains("is-open") ?? false;
+  }
+
+  function openDrawer() {
+    if (!drawer || !backdrop) return;
+    drawer.classList.add("is-open");
+    backdrop.classList.add("is-open");
+    drawer.setAttribute("aria-hidden", "false");
+    backdrop.setAttribute("aria-hidden", "false");
+    document.body.classList.add("drawer-open");
+    setTimeout(() => document.getElementById("keyName")?.focus(), 80);
+  }
+
+  function closeDrawer() {
+    if (!drawer || !backdrop) return;
+    drawer.classList.remove("is-open");
+    backdrop.classList.remove("is-open");
+    drawer.setAttribute("aria-hidden", "true");
+    backdrop.setAttribute("aria-hidden", "true");
+    document.body.classList.remove("drawer-open");
+  }
+
+  openDrawerBtn?.addEventListener("click", openDrawer);
+  closeDrawerBtn?.addEventListener("click", closeDrawer);
+  backdrop?.addEventListener("click", closeDrawer);
 
   bindSeg("ttlSeg", (v) => {
     if (v === "custom") {
@@ -793,14 +982,71 @@ export async function initDashboard() {
     state.filter = v;
     renderKeys();
   });
+  bindSeg("logFilter", (v) => {
+    state.logFilter = v;
+    renderLogs();
+  });
+
+  const logPauseBtn = document.getElementById("logPauseBtn");
+  const livePill = document.getElementById("livePill");
+  const livePillText = document.getElementById("livePillText");
+  logPauseBtn?.addEventListener("click", () => {
+    state.logsPaused = !state.logsPaused;
+    logPauseBtn.setAttribute("aria-pressed", String(state.logsPaused));
+    logPauseBtn.innerHTML = state.logsPaused ? PLAY_ICON : PAUSE_ICON;
+    logPauseBtn.title = state.logsPaused ? "Akışı Devam Ettir" : "Akışı Duraklat";
+    logPauseBtn.setAttribute("aria-label", logPauseBtn.title);
+    livePill?.classList.toggle("is-paused", state.logsPaused);
+    if (livePillText) livePillText.textContent = state.logsPaused ? "Duraklatıldı" : "Canlı";
+    if (!state.logsPaused) {
+      renderLogs();
+    }
+  });
+
+  document.getElementById("logClearBtn")?.addEventListener("click", () => {
+    state.logClearedBeforeId = state.logs.reduce(
+      (maxId, l) => Math.max(maxId, Number(l.id) || 0),
+      state.logClearedBeforeId
+    );
+    renderLogs();
+  });
+
+  document.getElementById("revokeAllBtn")?.addEventListener("click", async () => {
+    const activeKeys = state.keys.filter((k) => k.status === "active");
+    if (!activeKeys.length || state.revokingAll) return;
+
+    clearTimeout(state.revokeAllTimer);
+    if (!state.pendingRevokeAll) {
+      state.pendingRevokeAll = true;
+      syncRevokeAllBtn();
+      state.revokeAllTimer = setTimeout(() => {
+        state.pendingRevokeAll = false;
+        syncRevokeAllBtn();
+      }, BURN_CONFIRM_MS);
+      return;
+    }
+
+    state.pendingRevokeAll = false;
+    state.revokingAll = true;
+    syncRevokeAllBtn();
+    try {
+      await Promise.all(activeKeys.map((k) => revokeKey(k.id)));
+    } catch (err) {
+      console.error("Revoke all failed:", err);
+    } finally {
+      state.revokingAll = false;
+      await refresh();
+    }
+  });
 
   ["ttlCustomVal", "quotaCustomVal"].forEach((id) => {
     const el = document.getElementById(id);
+    if (!el) return;
     el.addEventListener("input", syncCustomControls);
     el.addEventListener("change", syncCustomControls);
   });
 
-  /* ----- Vault: MOCK TEST | GERÇEK KEY ----- */
+  /* ----- Vault: Mock | Gerçek ----- */
 
   const isMockVault = (v) => v.provider === "mock" || v.protocol === "mock";
 
@@ -822,17 +1068,17 @@ export async function initDashboard() {
     document.getElementById("liveKeyEye").disabled = !isNew;
 
     const provider = state.providers.find((p) => p.id === document.getElementById("liveProvider").value);
-    document.getElementById("liveKey").placeholder = provider?.key_hint ? `${provider.key_hint}` : "Master API key";
+    document.getElementById("liveKey").placeholder = provider?.key_hint ? `${provider.key_hint}` : "Master API Key";
 
     const badge = document.getElementById("vaultBadge");
     if (!live) {
-      badge.textContent = "MOCK";
+      badge.textContent = "Mock";
       badge.className = "badge";
     } else if (liveReady()) {
-      badge.textContent = "● LIVE";
+      badge.textContent = "● Canlı";
       badge.className = "badge badge-live";
     } else {
-      badge.textContent = "KEY BEKLENİYOR";
+      badge.textContent = "Key bekleniyor";
       badge.className = "badge badge-wait";
     }
   }
@@ -868,7 +1114,7 @@ export async function initDashboard() {
         <label class="opt" title="${escapeHtml(v.base_url || "")}">
           <input type="radio" name="liveVault" value="${v.id}" ${String(v.id) === String(state.liveVault) ? "checked" : ""} />
           <span class="box" aria-hidden="true"></span>
-          <span class="txt">${escapeHtml(v.name)} <span class="muted">${escapeHtml(v.key_preview)}</span></span>
+          <span class="txt">${escapeHtml(v.name)} <span class="muted mono">${escapeHtml(v.key_preview)}</span></span>
           <span class="end">${escapeHtml(v.provider)}</span>
         </label>`
       )
@@ -877,7 +1123,7 @@ export async function initDashboard() {
       <label class="opt">
         <input type="radio" name="liveVault" value="new" ${state.liveVault === "new" ? "checked" : ""} />
         <span class="box" aria-hidden="true"></span>
-        <span class="txt">Yeni key gir</span>
+        <span class="txt">Yeni anahtar gir</span>
         <span class="end">${liveVaults.length ? `${liveVaults.length} kayıtlı` : ""}</span>
       </label>${savedRows}`;
     syncVaultUi();
@@ -921,7 +1167,6 @@ export async function initDashboard() {
   });
 
   document.getElementById("liveProvider").addEventListener("change", syncVaultUi);
-
   document.getElementById("liveKey").addEventListener("input", syncVaultUi);
 
   document.getElementById("liveKeyEye").addEventListener("click", (e) => {
@@ -934,7 +1179,6 @@ export async function initDashboard() {
     btn.setAttribute("aria-label", show ? "Anahtarı gizle" : "Anahtarı göster");
   });
 
-  // Returns the master_key_id for the new burner key (creating a live vault entry if needed).
   async function resolveMasterKeyId() {
     if (state.vaultMode === "mock") {
       const vault = document.querySelector('input[name="vault"]:checked');
@@ -944,7 +1188,7 @@ export async function initDashboard() {
 
     const input = document.getElementById("liveKey");
     const raw = input.value.trim();
-    if (!raw) throw new Error("GERÇEK MASTER KEY GİRİN VEYA KAYITLI BİR KASA SEÇİN");
+    if (!raw) throw new Error("Gerçek master anahtar girin veya kayıtlı bir kasa seçin.");
     const providerId = document.getElementById("liveProvider").value;
     const provider = state.providers.find((p) => p.id === providerId);
     const master = await createMasterKey({
@@ -952,7 +1196,6 @@ export async function initDashboard() {
       provider: providerId,
       api_key: raw,
     });
-    // Never keep the secret around in the page once it is stored server-side.
     input.value = "";
     input.type = "password";
     state.liveVault = String(master.id);
@@ -975,17 +1218,19 @@ export async function initDashboard() {
 
     const tunnelBtn = document.getElementById("tunnelStatusBtn");
     const tunnelDot = document.getElementById("tunnelDot");
-    const tunnelText = document.getElementById("tunnelStatusText");
-    if (tunnelBtn && tunnelDot && tunnelText) {
+    if (tunnelBtn && tunnelDot) {
       tunnelDot.classList.toggle("is-https", isHttps);
       if (tunnelBtn.dataset.copiedLock !== "1") {
-        tunnelText.textContent = isHttps
-          ? `HTTPS · ${base.replace(/^https:\/\//, "")}`
-          : base;
+        tunnelBtn.title = isHttps
+          ? `Canlı Tünel: ${base} (kopyalamak için tıkla)`
+          : `${base} (kopyalamak için tıkla)`;
       }
-      tunnelBtn.title = isHttps
-        ? `Canlı HTTPS Tüneli: ${base} (kopyalamak için tıkla)`
-        : `Yerel Proxy: ${base} (tünel bekleniyor · kopyalamak için tıkla)`;
+      tunnelBtn.setAttribute("aria-label", `Proxy adresi: ${base} (kopyalamak için tıkla)`);
+    }
+
+    const epPill = document.getElementById("quickEndpointBtn");
+    if (epPill && epPill.dataset.copiedLock !== "1") {
+      epPill.title = `${base}/v1 adresini kopyala`;
     }
   }
 
@@ -1011,17 +1256,21 @@ export async function initDashboard() {
     try {
       const [keys, logs, health] = await Promise.all([
         fetchKeys(),
-        fetchLogs(30),
+        fetchLogs(50),
         fetchHealth().catch(() => null),
       ]);
       state.keys = keys;
+      state.logs = logs;
       pruneRawKeys(keys);
       if (health?.public_url) {
         state.publicUrl = health.public_url;
       }
       syncPublicUrlUI();
+      renderKpis();
       renderKeys();
-      renderLogs(logs);
+      if (!state.logsPaused) {
+        renderLogs(logs);
+      }
     } catch (err) {
       console.error("Dashboard refresh error:", err);
     }
@@ -1036,8 +1285,8 @@ export async function initDashboard() {
     const budgetInfo = getResolvedBudget();
     if (!ttlInfo.valid || !budgetInfo.valid) {
       errEl.textContent = !ttlInfo.valid
-        ? "GEÇERLİ BİR SÜRE GİRİN (1 DK – 30 GÜN)"
-        : "GEÇERLİ BİR KOTA TUTARI GİRİN (> $0)";
+        ? "Geçerli bir süre girin (1 dk – 30 gün)."
+        : "Geçerli bir kota tutarı girin (> $0).";
       errEl.hidden = false;
       syncCustomControls();
       return;
@@ -1064,7 +1313,7 @@ export async function initDashboard() {
       selectKeyInSimulator(latestCreatedKey);
       await refresh();
     } catch (err) {
-      errEl.textContent = (err.message || "Anahtar oluşturulamadı").toUpperCase();
+      errEl.textContent = err.message || "Anahtar oluşturulamadı.";
       errEl.hidden = false;
     } finally {
       state.submitting = false;
@@ -1091,10 +1340,10 @@ export async function initDashboard() {
     const ok = await copyText(targetValue);
     if (btn) {
       clearTimeout(btn._copyTimer);
-      btn.textContent = ok ? "KOPYALANDI ✓" : "HATA";
+      btn.textContent = ok ? "Kopyalandı ✓" : "Hata";
       btn.classList.toggle("is-copied", ok);
       btn._copyTimer = setTimeout(() => {
-        btn.textContent = "KOPYALA";
+        btn.textContent = "Kopyala";
         btn.classList.remove("is-copied");
       }, 1500);
     }
@@ -1105,13 +1354,32 @@ export async function initDashboard() {
     tunnelBtnEl.addEventListener("click", async () => {
       const base = getCleanPublicUrl();
       const ok = await copyText(base);
-      const textEl = document.getElementById("tunnelStatusText");
-      if (!textEl) return;
       clearTimeout(tunnelBtnEl._copyTimer);
       tunnelBtnEl.dataset.copiedLock = "1";
-      textEl.textContent = ok ? "KOPYALANDI ✓" : "KOPYALANAMADI";
+      tunnelBtnEl.classList.toggle("is-copied", ok);
+      tunnelBtnEl.title = ok ? `Kopyalandı: ${base}` : "Kopyalanamadı";
       tunnelBtnEl._copyTimer = setTimeout(() => {
         delete tunnelBtnEl.dataset.copiedLock;
+        tunnelBtnEl.classList.remove("is-copied");
+        syncPublicUrlUI();
+      }, 1500);
+    });
+  }
+
+  const quickEpBtn = document.getElementById("quickEndpointBtn");
+  const quickEpText = document.getElementById("quickEndpointText");
+  if (quickEpBtn && quickEpText) {
+    quickEpBtn.addEventListener("click", async () => {
+      const endpoint = `${getCleanPublicUrl()}/v1`;
+      const ok = await copyText(endpoint);
+      clearTimeout(quickEpBtn._copyTimer);
+      quickEpBtn.dataset.copiedLock = "1";
+      quickEpBtn.classList.toggle("is-copied", ok);
+      quickEpText.textContent = ok ? "Kopyalandı" : "Hata";
+      quickEpBtn._copyTimer = setTimeout(() => {
+        delete quickEpBtn.dataset.copiedLock;
+        quickEpBtn.classList.remove("is-copied");
+        quickEpText.textContent = "Endpoint";
         syncPublicUrlUI();
       }, 1500);
     });
@@ -1120,14 +1388,47 @@ export async function initDashboard() {
   document.getElementById("sendToSimBtn").addEventListener("click", () => {
     if (!latestCreatedKey) return;
     selectKeyInSimulator(latestCreatedKey);
+    closeDrawer();
+    switchToSimulatorIfDashboard();
   });
 
   document.getElementById("closeBannerBtn").addEventListener("click", () => {
     document.getElementById("newKeyBanner").hidden = true;
   });
 
-  // BURN: first click arms (CONFIRM BURN?), second click within 3s revokes.
   document.getElementById("keysTableBody").addEventListener("click", async (e) => {
+    const tplBtn = e.target.closest("button[data-template]");
+    if (tplBtn && !tplBtn.disabled) {
+      const tpl = KEY_TEMPLATES[tplBtn.dataset.template];
+      if (!tpl) return;
+      tplBtn.disabled = true;
+      try {
+        const mockVault = state.vaults.find(isMockVault);
+        const created = await createKey({
+          name: tpl.name,
+          budget_limit_usd: tpl.budget,
+          ttl_minutes: tpl.ttl,
+          allowed_models: ALL_MODELS,
+          master_key_id: mockVault ? Number(mockVault.id) : null,
+        });
+        latestCreatedKey = created.api_key;
+        state.rawKeys.set(created.id, created.api_key);
+        saveRawKeys();
+        selectKeyInSimulator(latestCreatedKey);
+        await refresh();
+      } catch (err) {
+        console.error("Template key create failed:", err);
+      } finally {
+        tplBtn.disabled = false;
+      }
+      return;
+    }
+
+    if (e.target.closest("button[data-open-drawer]")) {
+      openDrawer();
+      return;
+    }
+
     if (e.target.closest("button[data-goto-all]")) {
       const allBtn = document.querySelector('#keyFilter button[data-val="all"]');
       allBtn.click();
@@ -1139,7 +1440,10 @@ export async function initDashboard() {
     if (testBtn) {
       const row = state.keys.find((k) => k.id === Number(testBtn.dataset.testId));
       const raw = row && rawKeyFor(row);
-      if (raw) selectKeyInSimulator(raw);
+      if (raw) {
+        selectKeyInSimulator(raw);
+        switchToSimulatorIfDashboard();
+      }
       return;
     }
 
@@ -1178,16 +1482,26 @@ export async function initDashboard() {
   });
 
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && state.pendingBurnId !== null) {
+    if (e.key !== "Escape") return;
+    if (state.pendingRevokeAll) {
+      clearTimeout(state.revokeAllTimer);
+      state.pendingRevokeAll = false;
+      syncRevokeAllBtn();
+      return;
+    }
+    if (state.pendingBurnId !== null) {
       clearTimeout(state.burnTimer);
       state.pendingBurnId = null;
       renderKeys();
+      return;
+    }
+    if (isDrawerOpen()) {
+      closeDrawer();
     }
   });
 
   window.addEventListener("burner:activity", refresh);
 
-  // Simulator tells us what's in its x-api-key field, so TEST/YÜKLÜ always reflects it.
   window.addEventListener("burner:sim-key", (e) => {
     const next = String(e.detail?.apiKey || "").trim();
     if (next === state.simKey) return;
@@ -1195,7 +1509,6 @@ export async function initDashboard() {
     renderKeys();
   });
 
-  // Key hover reveal (event delegation survives the in-place row updates).
   const keysBody = document.getElementById("keysTableBody");
   keysBody.addEventListener("mouseover", (e) => {
     const el = e.target.closest("button.kpreview");
