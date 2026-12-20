@@ -107,6 +107,7 @@ const state = {
   revokeAllTimer: null,
   revokingAll: false,
   logsSig: "",
+  projectsSig: "",
   // id -> raw key, persisted in sessionStorage (see loadRawKeys); filled in initDashboard.
   rawKeys: new Map(),
   // Current value of the simulator's X-API-Key field (sent by simulator.js via burner:sim-key).
@@ -321,25 +322,6 @@ function segButtons(options, current) {
 function renderShell(root) {
   root.innerHTML = `
     <div class="dash-wrap">
-      <section class="kpi-strip" aria-label="Özet metrikler">
-        <article class="kpi-card">
-          <span class="kpi-label" data-i18n="kpi.activeKeys">Aktif Anahtar</span>
-          <strong id="kpiActiveKeys" class="kpi-val mono">0</strong>
-        </article>
-        <article class="kpi-card">
-          <span class="kpi-label" data-i18n="kpi.totalSpent">Harcama ($)</span>
-          <strong id="kpiTotalSpent" class="kpi-val mono">$0.0000</strong>
-        </article>
-        <article class="kpi-card">
-          <span class="kpi-label" data-i18n="kpi.remainingBudget">Kalan Bütçe ($)</span>
-          <strong id="kpiRemainingBudget" class="kpi-val mono">$0.0000</strong>
-        </article>
-        <article class="kpi-card" data-i18n-title="kpi.blockedTitle" title="401 / 402 / 403 / 429">
-          <span class="kpi-label" data-i18n="kpi.blocked">Engellenen İstek</span>
-          <strong id="kpiBlockedRequests" class="kpi-val mono">0</strong>
-        </article>
-      </section>
-
       <div class="dash-main">
         <section class="panel panel-keys">
           <header class="panel-head">
@@ -1040,65 +1022,63 @@ function sortedKeys() {
   });
 }
 
-function renderKpis() {
-  const activeKeys = state.keys.filter((k) => k.status === "active");
-  const totalSpent = state.keys.reduce((sum, k) => sum + (Number(k.spent_usd) || 0), 0);
-  const remainingBudget = activeKeys.reduce(
-    (sum, k) => sum + Math.max(0, (Number(k.budget_limit_usd) || 0) - (Number(k.spent_usd) || 0)),
-    0
-  );
-  const blockedCount = state.logs.filter(
-    (l) =>
-      l.status_code === 401 ||
-      l.status_code === 402 ||
-      l.status_code === 403 ||
-      l.status_code === 429
-  ).length;
-
-  const activeEl = document.getElementById("kpiActiveKeys");
-  const spentEl = document.getElementById("kpiTotalSpent");
-  const remEl = document.getElementById("kpiRemainingBudget");
-  const blockedEl = document.getElementById("kpiBlockedRequests");
-
-  if (activeEl) activeEl.textContent = String(activeKeys.length);
-  if (spentEl) spentEl.textContent = formatUsd4(totalSpent);
-  if (remEl) remEl.textContent = formatUsd4(remainingBudget);
-  if (blockedEl) blockedEl.textContent = String(blockedCount);
-}
-
 function renderCostsShell() {
   const host = document.getElementById("costs-root");
   if (!host) return;
   host.innerHTML = `
-    <section class="panel panel-costs" aria-label="Proje maliyet özeti">
-      <header class="panel-head">
-        <div class="panel-title-group">
-          <h2 data-i18n="proj.title">Project Cost Summary</h2>
-          <span id="planPill" class="plan-pill">Community</span>
+    <div class="costs-wrap">
+      <section class="kpi-strip costs-kpis" aria-label="Maliyet özeti">
+        <article class="kpi-card">
+          <span class="kpi-label" data-i18n="costs.totalSpend">Total Spend</span>
+          <strong id="costTotalSpent" class="kpi-val mono">$0.0000</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label" data-i18n="costs.totalBudget">Total Budget</span>
+          <strong id="costTotalBudget" class="kpi-val mono">$0.0000</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label" data-i18n="costs.remainingBudget">Remaining Budget</span>
+          <strong id="costRemainingBudget" class="kpi-val mono">$0.0000</strong>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-label" data-i18n="costs.totalRequests">Total Requests</span>
+          <strong id="costTotalRequests" class="kpi-val mono">0</strong>
+        </article>
+      </section>
+
+      <section class="panel panel-costs" aria-label="Proje maliyet özeti">
+        <header class="panel-head">
+          <div class="panel-title-group">
+            <h2 data-i18n="proj.title">Project Cost Summary</h2>
+            <span id="planPill" class="plan-pill">Community</span>
+          </div>
+          <button id="exportCsvBtn" type="button" class="btn-csv" data-i18n-title="proj.csvTitle" title="Download logs and cost data as CSV">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+              <path d="M8 2.5v7.5m0 0-3-3m3 3 3-3M2.75 11.5v1.25c0 .41.34.75.75.75h9c.41 0 .75-.34.75-.75V11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span id="exportCsvLabel" data-i18n="proj.csvBtn">Export CSV</span>
+          </button>
+        </header>
+        <div class="panel-body">
+          <table class="tbl costs-tbl">
+            <thead>
+              <tr>
+                <th data-i18n="costs.colProject">Project Tag</th>
+                <th data-i18n="costs.colRequests">Requests</th>
+                <th data-i18n="costs.colKeys">Active / Burned Keys</th>
+                <th data-i18n="costs.colUsage">Budget Usage</th>
+                <th class="r" data-i18n="costs.colCost">Cost</th>
+                <th class="r cost-act-col" aria-label="CSV"></th>
+              </tr>
+            </thead>
+            <tbody id="costsTableBody">
+              <tr class="empty"><td colspan="6" data-i18n="proj.empty">No project data yet.</td></tr>
+            </tbody>
+            <tfoot id="costsTableFoot" hidden></tfoot>
+          </table>
         </div>
-        <button id="exportCsvBtn" type="button" class="btn-csv" data-i18n-title="proj.csvTitle" title="Download logs and cost data as CSV">
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
-            <path d="M8 2.5v7.5m0 0-3-3m3 3 3-3M2.75 11.5v1.25c0 .41.34.75.75.75h9c.41 0 .75-.34.75-.75V11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-          <span id="exportCsvLabel" data-i18n="proj.csvBtn">Export CSV</span>
-        </button>
-      </header>
-      <div class="panel-body">
-        <table class="tbl costs-tbl">
-          <thead>
-            <tr>
-              <th data-i18n="costs.colProject">Project Tag</th>
-              <th data-i18n="costs.colRequests">Requests</th>
-              <th data-i18n="costs.colKeys">Active / Burned Keys</th>
-              <th class="r" data-i18n="costs.colCost">Cost</th>
-            </tr>
-          </thead>
-          <tbody id="costsTableBody">
-            <tr class="empty"><td colspan="4" data-i18n="proj.empty">No project data yet.</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
+      </section>
+    </div>
   `;
 }
 
@@ -1116,19 +1096,56 @@ function renderProjects() {
     pill.textContent = label;
     pill.classList.toggle("is-paid", state.plan !== "community");
   }
-  const tbody = document.getElementById("costsTableBody");
-  if (!tbody) return;
+
   const list = Array.isArray(state.projectAnalytics) ? state.projectAnalytics : [];
+  const totalSpent = list.reduce((s, p) => s + (Number(p.total_spent_usd) || 0), 0);
+  const totalBudget = list.reduce((s, p) => s + (Number(p.total_budget_usd) || 0), 0);
+  const totalReqs = list.reduce((s, p) => s + (Number(p.request_count) || 0), 0);
+  const totalActive = list.reduce((s, p) => s + (Number(p.active_keys) || 0), 0);
+  const totalRevoked = list.reduce((s, p) => s + (Number(p.revoked_keys) || 0), 0);
+  const remainingActive = state.keys
+    .filter((k) => k.status === "active")
+    .reduce(
+      (s, k) => s + Math.max(0, (Number(k.budget_limit_usd) || 0) - (Number(k.spent_usd) || 0)),
+      0
+    );
+
+  const spentEl = document.getElementById("costTotalSpent");
+  const budgetEl = document.getElementById("costTotalBudget");
+  const remEl = document.getElementById("costRemainingBudget");
+  const reqEl = document.getElementById("costTotalRequests");
+  if (spentEl) spentEl.textContent = formatUsd4(totalSpent);
+  if (budgetEl) budgetEl.textContent = formatUsd4(totalBudget);
+  if (remEl) remEl.textContent = formatUsd4(remainingActive);
+  if (reqEl) reqEl.textContent = String(totalReqs);
+
+  const tbody = document.getElementById("costsTableBody");
+  const tfoot = document.getElementById("costsTableFoot");
+  if (!tbody) return;
+
+  const sig = `${getLang()}:${JSON.stringify(list)}`;
+  if (sig === state.projectsSig) return;
+  state.projectsSig = sig;
+
   if (!list.length) {
-    tbody.innerHTML = `<tr class="empty"><td colspan="4">${escapeHtml(t("proj.empty"))}</td></tr>`;
+    tbody.innerHTML = `<tr class="empty"><td colspan="6">${escapeHtml(t("proj.empty"))}</td></tr>`;
+    if (tfoot) {
+      tfoot.innerHTML = "";
+      tfoot.hidden = true;
+    }
     return;
   }
+
   tbody.innerHTML = list
-    .map(
-      (p) => `
+    .map((p) => {
+      const spent = Number(p.total_spent_usd) || 0;
+      const budget = Math.max(Number(p.total_budget_usd) || 0, 0);
+      const pct = budget > 0 ? Math.min(100, (spent / budget) * 100) : 0;
+      const isHot = pct >= 80;
+      return `
       <tr title="${escapeHtml(
         t("proj.chipTitle", {
-          budget: formatUsd4(p.total_budget_usd),
+          budget: formatUsd4(budget),
           count: p.key_count,
         })
       )}">
@@ -1140,10 +1157,50 @@ function renderProjects() {
             revoked: Number(p.revoked_keys) || 0,
           })
         )}</td>
-        <td class="r mono cost-strong">${formatUsd4(p.total_spent_usd)}</td>
-      </tr>`
-    )
+        <td>
+          <div class="cost-usage">
+            <div class="cost-bar${isHot ? " is-hot" : ""}"><span class="cost-bar-fill" style="width:${pct.toFixed(1)}%"></span></div>
+            <span class="cost-usage-meta mono">${Math.round(pct)}% · ${formatUsd4(budget)}</span>
+          </div>
+        </td>
+        <td class="r mono cost-strong">${formatUsd4(spent)}</td>
+        <td class="r cost-act-col">
+          <button
+            type="button"
+            class="btn-csv-sm"
+            data-export-project="${escapeHtml(p.project_tag)}"
+            title="${escapeHtml(t("costs.exportProjectTitle", { tag: p.project_tag }))}"
+            aria-label="${escapeHtml(t("costs.exportProjectTitle", { tag: p.project_tag }))}"
+          >
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+              <path d="M8 2.5v7.5m0 0-3-3m3 3 3-3M2.75 11.5v1.25c0 .41.34.75.75.75h9c.41 0 .75-.34.75-.75V11.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </td>
+      </tr>`;
+    })
     .join("");
+
+  if (tfoot) {
+    if (list.length > 1) {
+      const totalPct = totalBudget > 0 ? Math.min(100, (totalSpent / totalBudget) * 100) : 0;
+      tfoot.innerHTML = `
+        <tr>
+          <td>${escapeHtml(t("costs.totalRow"))}</td>
+          <td class="mono">${totalReqs}</td>
+          <td class="muted">${escapeHtml(
+            t("costs.keysCell", { active: totalActive, revoked: totalRevoked })
+          )}</td>
+          <td class="mono muted">${Math.round(totalPct)}% · ${formatUsd4(totalBudget)}</td>
+          <td class="r mono cost-strong">${formatUsd4(totalSpent)}</td>
+          <td></td>
+        </tr>`;
+      tfoot.hidden = false;
+    } else {
+      tfoot.innerHTML = "";
+      tfoot.hidden = true;
+    }
+  }
 }
 
 function syncRevokeAllBtn() {
@@ -2043,23 +2100,10 @@ Model    : ${sampleModel}
 
   function syncPublicUrlUI() {
     const base = getCleanPublicUrl();
-    const isHttps = base.startsWith("https://");
 
     const baseEl = document.getElementById("revealBaseUrlVal");
     if (baseEl) baseEl.textContent = `${base}/v1`;
     renderConfigSnippet();
-
-    const tunnelBtn = document.getElementById("tunnelStatusBtn");
-    const tunnelDot = document.getElementById("tunnelDot");
-    if (tunnelBtn && tunnelDot) {
-      tunnelDot.classList.toggle("is-https", isHttps);
-      if (tunnelBtn.dataset.copiedLock !== "1") {
-        tunnelBtn.title = isHttps
-          ? t("nav.tunnelLive", { url: base })
-          : t("nav.proxyCopyTitle", { url: base });
-      }
-      tunnelBtn.setAttribute("aria-label", t("nav.proxyAddrAria", { url: base }));
-    }
 
     const epPill = document.getElementById("quickEndpointBtn");
     if (epPill && epPill.dataset.copiedLock !== "1") {
@@ -2100,7 +2144,6 @@ Model    : ${sampleModel}
       pruneRawKeys(keys);
       emitSavedKeys();
       syncPublicUrlUI();
-      renderKpis();
       renderProjects();
       renderKeys();
       if (!state.logsPaused) {
@@ -2207,23 +2250,6 @@ Model    : ${sampleModel}
       }, 1500);
     }
   });
-
-  const tunnelBtnEl = document.getElementById("tunnelStatusBtn");
-  if (tunnelBtnEl) {
-    tunnelBtnEl.addEventListener("click", async () => {
-      const base = getCleanPublicUrl();
-      const ok = await copyText(base);
-      clearTimeout(tunnelBtnEl._copyTimer);
-      tunnelBtnEl.dataset.copiedLock = "1";
-      tunnelBtnEl.classList.toggle("is-copied", ok);
-      tunnelBtnEl.title = ok ? t("nav.copiedUrl", { url: base }) : t("nav.copyFailed");
-      tunnelBtnEl._copyTimer = setTimeout(() => {
-        delete tunnelBtnEl.dataset.copiedLock;
-        tunnelBtnEl.classList.remove("is-copied");
-        syncPublicUrlUI();
-      }, 1500);
-    });
-  }
 
   const quickEpBtn = document.getElementById("quickEndpointBtn");
   const quickEpText = document.getElementById("quickEndpointText");
@@ -2742,6 +2768,20 @@ Model    : ${sampleModel}
     }
   });
 
+  document.getElementById("costsTableBody")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-export-project]");
+    if (!btn || btn.disabled) return;
+    const tag = btn.dataset.exportProject || "";
+    btn.disabled = true;
+    try {
+      await downloadLogsCsv(tag);
+    } catch (err) {
+      console.error("Project CSV export failed:", err);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   function enterLoggedOutState(notice = "") {
     const wasAuthed = state.authenticated;
     state.authenticated = false;
@@ -2755,9 +2795,9 @@ Model    : ${sampleModel}
     state.vaultTests.clear();
     setVaultActionError("");
     state.projectAnalytics = [];
+    state.projectsSig = "";
     state.logsSig = "";
     emitSavedKeys();
-    renderKpis();
     renderProjects();
     renderKeys();
     renderLogs([]);
@@ -2868,10 +2908,10 @@ Model    : ${sampleModel}
     applyStaticI18n(document.getElementById("modal-root"));
     rowSigs.clear();
     state.logsSig = "";
+    state.projectsSig = "";
     syncLogPauseUi();
     syncLogClearBtn();
     syncPublicUrlUI();
-    renderKpis();
     renderProjects();
     renderKeys();
     renderLogs();

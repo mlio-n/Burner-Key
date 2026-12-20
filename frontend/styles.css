@@ -541,6 +541,19 @@ body[data-view="costs"] #workspace {
   grid-template-columns: minmax(0, 1fr);
 }
 
+.costs-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  height: 100%;
+}
+
+.panel-costs {
+  flex: 1;
+  min-height: 0;
+}
+
 .panel-costs .panel-body {
   overflow: auto;
 }
@@ -548,6 +561,76 @@ body[data-view="costs"] #workspace {
 .costs-tbl .cost-strong {
   font-weight: 600;
   color: var(--text);
+}
+
+.costs-tbl .cost-act-col {
+  width: 44px;
+}
+
+.cost-usage {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 150px;
+}
+
+.cost-bar {
+  flex: 1 1 80px;
+  max-width: 120px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--meter-track);
+  overflow: hidden;
+}
+
+.cost-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--magenta);
+}
+
+.cost-bar.is-hot .cost-bar-fill {
+  background: var(--red);
+}
+
+.cost-usage-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.btn-csv-sm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-csv-sm:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.btn-csv-sm:disabled {
+  opacity: 0.45;
+  cursor: wait;
+}
+
+.costs-tbl tfoot td {
+  border-top: 1px solid var(--border-strong);
+  border-bottom: 0;
+  background: var(--surface-2);
+  font-weight: 600;
 }
 
 body[data-view="split"] #workspace {
