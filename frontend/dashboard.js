@@ -29,8 +29,6 @@ import { applyStaticI18n, getLang, localizeErrorMessage, t } from "./i18n.js";
 
 const EYE_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1 8s2.5-5 7-5 7 5 7 5-2.5 5-7 5-7-5-7-5z" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="1.75" fill="currentColor"/></svg>`;
 const EYE_OFF_ICON = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1 8s2.5-5 7-5 7 5 7 5-2.5 5-7 5-7-5-7-5z" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M2 14L14 2" stroke="currentColor" stroke-width="1.3"/></svg>`;
-const PAUSE_ICON = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><rect x="3.5" y="3" width="3" height="10" rx="0.8" fill="currentColor"/><rect x="9.5" y="3" width="3" height="10" rx="0.8" fill="currentColor"/></svg>`;
-const PLAY_ICON = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M4.5 3.25v9.5l8-4.75-8-4.75Z" fill="currentColor"/></svg>`;
 const CLEAR_ICON = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3.25c0-.41.34-.75.75-.75h2.5c.41 0 .75.34.75.75V4.5m1.5 0-.6 7.6a1.25 1.25 0 0 1-1.25 1.15H6.35a1.25 1.25 0 0 1-1.25-1.15L4.5 4.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 const KEY_TEMPLATES = {
@@ -95,7 +93,6 @@ const state = {
   keys: [],
   logs: [],
   logFilter: "all",
-  logsPaused: false,
   logClearedBeforeId: 0,
   pendingClearLogs: false,
   clearLogsTimer: null,
@@ -374,7 +371,6 @@ function renderShell(root) {
           <header class="panel-head">
             <div class="panel-title-group">
               <h2 data-i18n="logs.title">Canlı Loglar</h2>
-              <span id="livePill" class="live-pill"><span class="pulse-dot" aria-hidden="true"></span><span id="livePillText">Canlı</span></span>
             </div>
             <div class="log-controls">
               <div id="logFilter" class="seg seg-xs" role="group" aria-label="Log durum filtresi">
@@ -382,14 +378,6 @@ function renderShell(root) {
                 <button type="button" data-val="2xx" aria-pressed="false">200</button>
                 <button type="button" data-val="4xx" aria-pressed="false" data-i18n="logs.filterErr">Hata</button>
               </div>
-              <button
-                id="logPauseBtn"
-                class="icon-btn icon-btn-sm"
-                type="button"
-                aria-pressed="false"
-                title="Akışı Duraklat"
-                aria-label="Akışı Duraklat"
-              >${PAUSE_ICON}</button>
               <button
                 id="logClearBtn"
                 class="icon-btn icon-btn-sm log-clear-btn"
@@ -1595,30 +1583,6 @@ export async function initDashboard() {
     renderLogs();
   });
 
-  const logPauseBtn = document.getElementById("logPauseBtn");
-  const livePill = document.getElementById("livePill");
-  const livePillText = document.getElementById("livePillText");
-  function syncLogPauseUi() {
-    if (logPauseBtn) {
-      logPauseBtn.setAttribute("aria-pressed", String(state.logsPaused));
-      logPauseBtn.innerHTML = state.logsPaused ? PLAY_ICON : PAUSE_ICON;
-      logPauseBtn.title = state.logsPaused ? t("logs.resumeTitle") : t("logs.pauseTitle");
-      logPauseBtn.setAttribute("aria-label", logPauseBtn.title);
-    }
-    livePill?.classList.toggle("is-paused", state.logsPaused);
-    if (livePillText) {
-      livePillText.textContent = state.logsPaused ? t("logs.paused") : t("logs.live");
-    }
-  }
-  syncLogPauseUi();
-  logPauseBtn?.addEventListener("click", () => {
-    state.logsPaused = !state.logsPaused;
-    syncLogPauseUi();
-    if (!state.logsPaused) {
-      renderLogs();
-    }
-  });
-
   const logClearBtn = document.getElementById("logClearBtn");
   function syncLogClearBtn() {
     if (!logClearBtn) return;
@@ -2146,9 +2110,7 @@ Model    : ${sampleModel}
       syncPublicUrlUI();
       renderProjects();
       renderKeys();
-      if (!state.logsPaused) {
-        renderLogs(logs);
-      }
+      renderLogs(logs);
     } catch (err) {
       if (err?.status === 401) return;
       console.error("Dashboard refresh error:", err);
@@ -2909,7 +2871,6 @@ Model    : ${sampleModel}
     rowSigs.clear();
     state.logsSig = "";
     state.projectsSig = "";
-    syncLogPauseUi();
     syncLogClearBtn();
     syncPublicUrlUI();
     renderProjects();
